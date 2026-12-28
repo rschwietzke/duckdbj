@@ -1,0 +1,58 @@
+# origin: duckdb/test/sql/aggregate/group/test_group_by_alias.test
+# description: Test aliases in group by/aggregation
+# group: [aggregate]
+
+# skipped: SET default_null_order='nulls_first' (explicit NULLS FIRST used below)
+# skipped: modulo operator (%) queries, GROUP BY ordinal (1/42), ORDER BY ALL, FIRST()
+
+statement ok
+CREATE TABLE integers(i INTEGER)
+
+statement ok
+INSERT INTO integers VALUES (1), (2), (3), (NULL)
+
+# alias in GROUP BY and HAVING using arithmetic expression
+query IR
+SELECT (i + 1) AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING k > 2 ORDER BY k;
+----
+3	2.000000
+4	3.000000
+
+# expression equivalent in HAVING
+query IR
+SELECT (i + 1) AS k, SUM(i) FROM integers WHERE i IS NOT NULL GROUP BY k HAVING i + 1 > 2 ORDER BY k;
+----
+3	2.000000
+4	3.000000
+
+# group by with NULL key and alias in SELECT
+query IR
+SELECT i, SUM(i) FROM integers GROUP BY i ORDER BY i NULLS FIRST;
+----
+NULL	NULL
+1	1.000000
+2	2.000000
+3	3.000000
+
+# alias distinct from grouping column in ORDER BY
+query IIR
+SELECT i, i + 10 AS k, SUM(i) FROM integers GROUP BY i ORDER BY k NULLS FIRST, 3;
+----
+NULL	NULL	NULL
+1	11	1.000000
+2	12	2.000000
+3	13	3.000000
+
+# ORDER on a non-grouping column should error
+statement error
+SELECT (10 - i) AS k, SUM(i) FROM integers GROUP BY k ORDER BY i;
+----
+
+# group by alias used inside aggregate
+query II
+SELECT (10 - i) AS k, SUM(10 - i) FROM integers GROUP BY k ORDER BY k NULLS FIRST;
+----
+NULL	NULL
+7	7
+8	8
+9	9

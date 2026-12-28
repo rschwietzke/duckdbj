@@ -426,7 +426,10 @@ public final class HashJoinTable {
             long kh = switch (buildTypes[kc]) {
                 case INTEGER, DATE -> mix64(payload.intCols[kc][row]);
                 case BIGINT -> mix64(payload.longCols[kc][row]);
-                case DOUBLE -> mix64(Double.doubleToRawLongBits(payload.doubleCols[kc][row]));
+                case DOUBLE -> {
+                    double d = payload.doubleCols[kc][row];
+                    yield mix64(d == 0.0 ? 0L : Double.doubleToRawLongBits(d));
+                }
                 case BOOLEAN -> payload.boolCols[kc][row];
                 case VARCHAR -> StringColumnVector.hashBytes(payload.strBytes[kc], payload.strOffsets[kc][row], payload.strLengths[kc][row]);
             };
@@ -442,7 +445,10 @@ public final class HashJoinTable {
             long kh = switch (buildTypes[buildKeyCols[i]]) {
                 case INTEGER, DATE -> mix64(((IntColumnVector) probe.vectors[pc]).data[row]);
                 case BIGINT -> mix64(((LongColumnVector) probe.vectors[pc]).data[row]);
-                case DOUBLE -> mix64(Double.doubleToRawLongBits(((DoubleColumnVector) probe.vectors[pc]).data[row]));
+                case DOUBLE -> {
+                    double d = ((DoubleColumnVector) probe.vectors[pc]).data[row];
+                    yield mix64(d == 0.0 ? 0L : Double.doubleToRawLongBits(d));
+                }
                 case BOOLEAN -> ((com.duckdbj.vector.BooleanColumnVector) probe.vectors[pc]).data[row];
                 case VARCHAR -> {
                     StringColumnVector sv = (StringColumnVector) probe.vectors[pc];

@@ -14,13 +14,14 @@ public record Token(Kind kind, String text, int pos) {
         EQ, NEQ, LT, LE, GT, GE,
 
         // Keywords
-        SELECT, FROM, WHERE, GROUP, BY, HAVING, ORDER, ASC, DESC, LIMIT,
+        SELECT, DISTINCT, FROM, WHERE, GROUP, BY, HAVING, ORDER, ASC, DESC,
+        NULLS, FIRST, LAST, LIMIT, OFFSET,
         AS, AND, OR, NOT, JOIN, INNER, ON,
         BETWEEN, LIKE, IN, IS, NULL,
         TRUE, FALSE,
         DATE, INTERVAL, DAY, MONTH, YEAR, EXTRACT,
-        CAST, CASE, WHEN, THEN, ELSE, END,
-        CREATE, TABLE, DROP, IF, EXISTS, EXPLAIN,
+        CAST, COALESCE, CASE, WHEN, THEN, ELSE, END,
+        CREATE, TABLE, DROP, IF, EXISTS, INSERT, INTO, VALUES, EXPLAIN,
 
         EOF
     }

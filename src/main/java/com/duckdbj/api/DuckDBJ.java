@@ -85,9 +85,117 @@ public final class DuckDBJ implements AutoCloseable {
                     throw new IllegalArgumentException("Table does not exist: " + dt.tableName());
                 }
             }
+            case Ast.InsertStmt ins -> executeInsert(ins);
             case Ast.SelectStmt sel -> query(sel);
             case Ast.ExplainStmt ex -> explain(ex.query());
         }
+    }
+
+    private void executeInsert(Ast.InsertStmt ins) {
+        Table table = catalog.require(ins.tableName());
+        TableSchema schema = table.schema;
+        int tableCols = schema.columnCount();
+        int[] colMap;
+        if (ins.columns().isEmpty()) {
+            colMap = new int[tableCols];
+            for (int i = 0; i < tableCols; i++) colMap[i] = i;
+        } else {
+            colMap = new int[ins.columns().size()];
+            for (int i = 0; i < colMap.length; i++) {
+                int idx = schema.findColumn(ins.columns().get(i));
+                if (idx < 0) throw new IllegalArgumentException("Unknown column in INSERT: " + ins.columns().get(i));
+                colMap[i] = idx;
+            }
+        }
+        Table.Appender app = table.appender();
+        for (List<Ast.Expr> row : ins.rows()) {
+            if (row.size() != colMap.length) {
+                throw new IllegalArgumentException("INSERT expected " + colMap.length + " values, got " + row.size());
+            }
+            Object[] rowVals = new Object[tableCols];
+            for (int i = 0; i < colMap.length; i++) {
+                rowVals[colMap[i]] = evalInsertConst(row.get(i));
+            }
+            app.beginRow();
+            for (int c = 0; c < tableCols; c++) {
+                app.appendObject(c, rowVals[c]);
+            }
+            app.endRow();
+        }
+        app.commit();
+    }
+
+    private static Object evalInsertConst(Ast.Expr expr) {
+        return switch (expr) {
+            case Ast.NullLit n -> null;
+            case Ast.IntLit i -> i.value();
+            case Ast.LongLit l -> l.value();
+            case Ast.DoubleLit d -> d.value();
+            case Ast.StringLit s -> s.value();
+            case Ast.BoolLit b -> b.value();
+            case Ast.DateLit d -> d.epochDays();
+            case Ast.UnaryExpr u -> {
+                Object op = evalInsertConst(u.operand());
+                if (op == null) yield null;
+                if (u.op().equals("-")) {
+                    if (op instanceof Integer i) yield -i;
+                    if (op instanceof Long l) yield -l;
+                    if (op instanceof Double d) yield -d;
+                }
+                if (u.op().equals("NOT") && op instanceof Boolean b) yield !b;
+                throw new IllegalArgumentException("Unsupported unary INSERT expr: " + u);
+            }
+            case Ast.CastExpr ce -> {
+                Object v = evalInsertConst(ce.expr());
+                if (v == null) yield null;
+                yield switch (ce.targetType()) {
+                    case INTEGER -> ((Number) v).intValue();
+                    case BIGINT -> ((Number) v).longValue();
+                    case DOUBLE -> ((Number) v).doubleValue();
+                    case BOOLEAN -> (v instanceof Boolean b) ? b : Boolean.parseBoolean(v.toString());
+                    case DATE -> (v instanceof Integer i) ? i : com.duckdbj.types.DateUtil.parseDate(v.toString());
+                    case VARCHAR -> v.toString();
+                };
+            }
+            case Ast.BinaryExpr b -> {
+                Object l = evalInsertConst(b.left());
+                Object r = evalInsertConst(b.right());
+                if (l == null || r == null) yield null;
+                if (b.left() instanceof Ast.DateLit dl && b.right() instanceof Ast.IntervalLit iv) {
+                    int sign = b.op().equals("+") ? 1 : -1;
+                    int amt = sign * iv.amount();
+                    yield switch (iv.unit()) {
+                        case "DAY" -> com.duckdbj.types.DateUtil.addDays(dl.epochDays(), amt);
+                        case "MONTH" -> com.duckdbj.types.DateUtil.addMonths(dl.epochDays(), amt);
+                        case "YEAR" -> com.duckdbj.types.DateUtil.addYears(dl.epochDays(), amt);
+                        default -> throw new IllegalArgumentException("Unsupported interval unit: " + iv.unit());
+                    };
+                }
+                if (l instanceof Number ln && r instanceof Number rn) {
+                    boolean isDbl = (l instanceof Double) || (r instanceof Double) || b.op().equals("/");
+                    if (isDbl) {
+                        double a = ln.doubleValue(), c = rn.doubleValue();
+                        yield switch (b.op()) {
+                            case "+" -> a + c;
+                            case "-" -> a - c;
+                            case "*" -> a * c;
+                            case "/" -> a / c;
+                            default -> throw new IllegalArgumentException("Unsupported INSERT op: " + b.op());
+                        };
+                    } else {
+                        long a = ln.longValue(), c = rn.longValue();
+                        yield switch (b.op()) {
+                            case "+" -> a + c;
+                            case "-" -> a - c;
+                            case "*" -> a * c;
+                            default -> throw new IllegalArgumentException("Unsupported INSERT op: " + b.op());
+                        };
+                    }
+                }
+                throw new IllegalArgumentException("Unsupported INSERT binary expr: " + b);
+            }
+            default -> throw new IllegalArgumentException("Unsupported expression in INSERT VALUES: " + expr);
+        };
     }
 
     public QueryResult query(String sql) {

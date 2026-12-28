@@ -1,0 +1,104 @@
+# origin: duckdb/test/sql/filter/test_constant_comparisons.test
+# description: Test expressions with constant comparisons
+# group: [filter]
+
+statement ok
+CREATE TABLE integers(a INTEGER, b INTEGER)
+
+statement ok
+INSERT INTO integers VALUES (2, 12)
+
+query II
+SELECT * FROM integers WHERE 2=2
+----
+2	12
+
+statement ok
+SELECT * FROM integers WHERE 2=3
+
+query II
+SELECT * FROM integers WHERE 2<>3
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 2<>2
+----
+
+query II
+SELECT * FROM integers WHERE 2>1
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 2>2
+----
+
+query II
+SELECT * FROM integers WHERE 2>=2
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 2>=3
+----
+
+query II
+SELECT * FROM integers WHERE 2<3
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 2<2
+----
+
+query II
+SELECT * FROM integers WHERE 2<=2
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 2<=1
+----
+
+# NULL constant comparisons evaluate to UNKNOWN (filtered out)
+query II
+SELECT * FROM integers WHERE NULL = 2
+----
+
+query II
+SELECT * FROM integers WHERE NULL <> 2
+----
+
+query II
+SELECT * FROM integers WHERE NULL = NULL
+----
+
+query II
+SELECT * FROM integers WHERE NOT (NULL = 2)
+----
+
+# Flipped column/constant comparisons
+query II
+SELECT * FROM integers WHERE 2 = a
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 1 < a AND 12 >= b
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 3 < a OR 12 = b
+----
+2	12
+
+query II
+SELECT * FROM integers WHERE 1 = 0 AND a > 0
+----
+
+query II
+SELECT * FROM integers WHERE 1 = 1 OR a > 100
+----
+2	12

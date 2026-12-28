@@ -17,15 +17,15 @@ public final class PhysicalPlanner {
         // Check if top-level has Sort/TopN/Limit
         if (plan instanceof LogicalPlan.TopN topN) {
             ColumnarBuffer input = execute(topN.input(), ctx);
-            return TopNSink.topN(input, topN.keys(), topN.limit());
+            return TopNSink.topN(input, topN.keys(), topN.limit(), topN.offset());
         }
         if (plan instanceof LogicalPlan.Sort sort) {
             ColumnarBuffer input = execute(sort.input(), ctx);
-            return SortSink.sort(input, sort.keys(), -1);
+            return SortSink.sort(input, sort.keys(), -1, 0);
         }
         if (plan instanceof LogicalPlan.Limit lim) {
             ColumnarBuffer input = execute(lim.input(), ctx);
-            return SortSink.limit(input, lim.limit());
+            return SortSink.limit(input, lim.limit(), lim.offset());
         }
 
         // Build and execute push pipeline for streaming subtree
@@ -40,6 +40,7 @@ public final class PhysicalPlanner {
 
     private static PipelineChain buildPipeline(LogicalPlan plan, ExecutionContext ctx) {
         return switch (plan) {
+            case LogicalPlan.SingleRow sr -> new PipelineChain(new SingleRowSource(), new ArrayList<>());
             case LogicalPlan.Scan s -> new PipelineChain(
                     new TableScanSource(s.table(), s.projectedCols(), s.outputTypes(), s.filters()),
                     new ArrayList<>());
@@ -149,6 +150,16 @@ public final class PhysicalPlanner {
                 }
                 next.accept(chunk);
             }
+        }
+    }
+
+    private static final class SingleRowSource implements PhysicalSource {
+        @Override public int morselCount() { return 1; }
+        @Override public Object createLocalState(ExecutionContext ctx) { return null; }
+        @Override public void scanMorsel(int morselId, Object localState, ExecutionContext ctx, PhysicalOperator.Consumer next) {
+            DataChunk chunk = new DataChunk(new com.duckdbj.vector.ColumnVector[0]);
+            chunk.count = 1;
+            next.accept(chunk);
         }
     }
 }

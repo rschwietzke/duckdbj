@@ -73,8 +73,34 @@ public final class Parser {
             }
             case CREATE -> parseCreateTable();
             case DROP -> parseDropTable();
+            case INSERT -> parseInsertStmt();
             default -> throw new IllegalArgumentException("Unexpected statement start: " + peek());
         };
+    }
+
+    private Ast.InsertStmt parseInsertStmt() {
+        expect(Token.Kind.INSERT);
+        expect(Token.Kind.INTO);
+        String tableName = expectIdentOrKeyword();
+        List<String> columns = new ArrayList<>();
+        if (match(Token.Kind.LPAREN)) {
+            do {
+                columns.add(expectIdentOrKeyword());
+            } while (match(Token.Kind.COMMA));
+            expect(Token.Kind.RPAREN);
+        }
+        expect(Token.Kind.VALUES);
+        List<List<Ast.Expr>> rows = new ArrayList<>();
+        do {
+            expect(Token.Kind.LPAREN);
+            List<Ast.Expr> vals = new ArrayList<>();
+            do {
+                vals.add(parseOr());
+            } while (match(Token.Kind.COMMA));
+            expect(Token.Kind.RPAREN);
+            rows.add(vals);
+        } while (match(Token.Kind.COMMA));
+        return new Ast.InsertStmt(tableName, columns, rows);
     }
 
     private Ast.DropTableStmt parseDropTable() {
@@ -122,6 +148,7 @@ public final class Parser {
 
     private Ast.SelectStmt parseSelectStmt() {
         expect(Token.Kind.SELECT);
+        boolean distinct = match(Token.Kind.DISTINCT);
         List<Ast.SelectItem> items = new ArrayList<>();
         do {
             if (peek().kind() == Token.Kind.STAR) {
@@ -175,16 +202,34 @@ public final class Parser {
                 } else if (match(Token.Kind.DESC)) {
                     asc = false;
                 }
-                orderBy.add(new Ast.OrderItem(expr, asc));
+                Boolean nullsFirst = null;
+                if (match(Token.Kind.NULLS)) {
+                    if (match(Token.Kind.FIRST)) {
+                        nullsFirst = Boolean.TRUE;
+                    } else {
+                        expect(Token.Kind.LAST);
+                        nullsFirst = Boolean.FALSE;
+                    }
+                }
+                orderBy.add(new Ast.OrderItem(expr, asc, nullsFirst));
             } while (match(Token.Kind.COMMA));
         }
 
         Integer limit = null;
+        Integer offset = null;
         if (match(Token.Kind.LIMIT)) {
             limit = Integer.parseInt(expect(Token.Kind.INT_LIT).text());
+            if (match(Token.Kind.OFFSET)) {
+                offset = Integer.parseInt(expect(Token.Kind.INT_LIT).text());
+            }
+        } else if (match(Token.Kind.OFFSET)) {
+            offset = Integer.parseInt(expect(Token.Kind.INT_LIT).text());
+            if (match(Token.Kind.LIMIT)) {
+                limit = Integer.parseInt(expect(Token.Kind.INT_LIT).text());
+            }
         }
 
-        return new Ast.SelectStmt(items, from, where, groupBy, having, orderBy, limit);
+        return new Ast.SelectStmt(distinct, items, from, where, groupBy, having, orderBy, limit, offset);
     }
 
     private Ast.TableRef parseTableRef() {
@@ -442,6 +487,16 @@ public final class Parser {
                 }
                 expect(Token.Kind.RPAREN);
                 yield new Ast.CastExpr(expr, type);
+            }
+            case COALESCE -> {
+                advance();
+                expect(Token.Kind.LPAREN);
+                List<Ast.Expr> args = new ArrayList<>();
+                do {
+                    args.add(parseOr());
+                } while (match(Token.Kind.COMMA));
+                expect(Token.Kind.RPAREN);
+                yield new Ast.CoalesceExpr(args);
             }
             case CASE -> {
                 advance();

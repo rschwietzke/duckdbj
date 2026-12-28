@@ -6,7 +6,7 @@ import java.util.List;
 public final class Ast {
     private Ast() {}
 
-    public sealed interface Statement permits SelectStmt, CreateTableStmt, DropTableStmt, ExplainStmt {}
+    public sealed interface Statement permits SelectStmt, CreateTableStmt, DropTableStmt, InsertStmt, ExplainStmt {}
 
     public record ExplainStmt(SelectStmt query) implements Statement {}
 
@@ -15,6 +15,8 @@ public final class Ast {
     public record ColumnDef(String name, DataType type) {}
 
     public record CreateTableStmt(String tableName, boolean ifNotExists, List<ColumnDef> columns) implements Statement {}
+
+    public record InsertStmt(String tableName, List<String> columns, List<List<Expr>> rows) implements Statement {}
 
     public record SelectItem(Expr expr, String alias) {}
 
@@ -26,22 +28,33 @@ public final class Ast {
 
     public record JoinRef(TableRef left, TableRef right, Expr onCondition) implements TableRef {}
 
-    public record OrderItem(Expr expr, boolean ascending) {}
+    public record OrderItem(Expr expr, boolean ascending, Boolean nullsFirst) {
+        public OrderItem(Expr expr, boolean ascending) {
+            this(expr, ascending, null);
+        }
+    }
 
     public record SelectStmt(
+            boolean distinct,
             List<SelectItem> selectItems,
             List<TableRef> from,
             Expr where,
             List<Expr> groupBy,
             Expr having,
             List<OrderItem> orderBy,
-            Integer limit
-    ) implements Statement {}
+            Integer limit,
+            Integer offset
+    ) implements Statement {
+        public SelectStmt(List<SelectItem> selectItems, List<TableRef> from, Expr where,
+                          List<Expr> groupBy, Expr having, List<OrderItem> orderBy, Integer limit) {
+            this(false, selectItems, from, where, groupBy, having, orderBy, limit, null);
+        }
+    }
 
     public sealed interface Expr permits
             IntLit, LongLit, DoubleLit, StringLit, BoolLit, DateLit, IntervalLit, NullLit,
             ColRef, StarRef, UnaryExpr, BinaryExpr, BetweenExpr, LikeExpr, InListExpr,
-            IsNullExpr, FuncCall, ExtractExpr, CastExpr, CaseExpr {}
+            IsNullExpr, FuncCall, ExtractExpr, CastExpr, CoalesceExpr, CaseExpr {}
 
     public record IntLit(int value) implements Expr {}
     public record LongLit(long value) implements Expr {}
@@ -64,6 +77,7 @@ public final class Ast {
     public record FuncCall(String name, List<Expr> args, boolean isStar) implements Expr {}
     public record ExtractExpr(String field, Expr expr) implements Expr {} // YEAR, MONTH, DAY
     public record CastExpr(Expr expr, DataType targetType) implements Expr {}
+    public record CoalesceExpr(List<Expr> args) implements Expr {}
     public record CaseWhen(Expr condition, Expr result) {}
     public record CaseExpr(List<CaseWhen> branches, Expr elseExpr) implements Expr {}
 }

@@ -34,9 +34,9 @@ public final class Optimizer {
             case LogicalPlan.Limit lim -> {
                 LogicalPlan child = rewriteTopN(lim.input());
                 if (child instanceof LogicalPlan.Sort sort) {
-                    yield new LogicalPlan.TopN(sort.input(), sort.keys(), lim.limit());
+                    yield new LogicalPlan.TopN(sort.input(), sort.keys(), lim.limit(), lim.offset());
                 }
-                yield new LogicalPlan.Limit(child, lim.limit());
+                yield new LogicalPlan.Limit(child, lim.limit(), lim.offset());
             }
             case LogicalPlan.Sort s -> new LogicalPlan.Sort(rewriteTopN(s.input()), s.keys());
             case LogicalPlan.Filter f -> new LogicalPlan.Filter(rewriteTopN(f.input()), f.predicate(), f.estimatedRows());
@@ -44,8 +44,9 @@ public final class Optimizer {
             case LogicalPlan.Aggregate a -> new LogicalPlan.Aggregate(rewriteTopN(a.input()), a.groupKeyCols(), a.aggs(), a.outputNames(), a.outputTypes(), a.estimatedRows());
             case LogicalPlan.HashJoin j -> new LogicalPlan.HashJoin(rewriteTopN(j.build()), rewriteTopN(j.probe()),
                     j.buildKeyCols(), j.probeKeyCols(), j.residualFilter(), j.outputNames(), j.outputTypes(), j.estimatedRows());
-            case LogicalPlan.TopN t -> new LogicalPlan.TopN(rewriteTopN(t.input()), t.keys(), t.limit());
+            case LogicalPlan.TopN t -> new LogicalPlan.TopN(rewriteTopN(t.input()), t.keys(), t.limit(), t.offset());
             case LogicalPlan.Scan s -> s;
+            case LogicalPlan.SingleRow sr -> sr;
         };
     }
 
@@ -70,10 +71,11 @@ public final class Optimizer {
 
     private static LogicalPlan pushDownAndReorderJoins(LogicalPlan plan) {
         return switch (plan) {
+            case LogicalPlan.SingleRow sr -> sr;
             case LogicalPlan.Scan s -> s;
             case LogicalPlan.Sort s -> new LogicalPlan.Sort(pushDownAndReorderJoins(s.input()), s.keys());
-            case LogicalPlan.TopN t -> new LogicalPlan.TopN(pushDownAndReorderJoins(t.input()), t.keys(), t.limit());
-            case LogicalPlan.Limit l -> new LogicalPlan.Limit(pushDownAndReorderJoins(l.input()), l.limit());
+            case LogicalPlan.TopN t -> new LogicalPlan.TopN(pushDownAndReorderJoins(t.input()), t.keys(), t.limit(), t.offset());
+            case LogicalPlan.Limit l -> new LogicalPlan.Limit(pushDownAndReorderJoins(l.input()), l.limit(), l.offset());
             case LogicalPlan.Aggregate a -> new LogicalPlan.Aggregate(pushDownAndReorderJoins(a.input()),
                     a.groupKeyCols(), a.aggs(), a.outputNames(), a.outputTypes(), a.estimatedRows());
             case LogicalPlan.Project p -> {
@@ -746,6 +748,7 @@ public final class Optimizer {
         }
 
         return switch (plan) {
+            case LogicalPlan.SingleRow sr -> new PruneResult(sr, new int[0]);
             case LogicalPlan.Scan s -> {
                 // Keep columns needed by parent OR referenced by pushed-down filters
                 BitSet keep = (BitSet) needed.clone();
@@ -878,22 +881,26 @@ public final class Optimizer {
                         identity);
             }
             case LogicalPlan.Sort s -> {
-                PruneResult child = pruneProjectionsInternal(s.input(), needed);
+                BitSet childNeed = (BitSet) needed.clone();
+                for (BoundExpr.SortKey k : s.keys()) childNeed.set(k.colIndex());
+                PruneResult child = pruneProjectionsInternal(s.input(), childNeed);
                 List<BoundExpr.SortKey> newKeys = s.keys().stream()
-                        .map(k -> new BoundExpr.SortKey(child.oldToNew[k.colIndex()], k.ascending()))
+                        .map(k -> new BoundExpr.SortKey(child.oldToNew[k.colIndex()], k.ascending(), k.nullsFirst()))
                         .toList();
                 yield new PruneResult(new LogicalPlan.Sort(child.plan, newKeys), child.oldToNew);
             }
             case LogicalPlan.TopN t -> {
-                PruneResult child = pruneProjectionsInternal(t.input(), needed);
+                BitSet childNeed = (BitSet) needed.clone();
+                for (BoundExpr.SortKey k : t.keys()) childNeed.set(k.colIndex());
+                PruneResult child = pruneProjectionsInternal(t.input(), childNeed);
                 List<BoundExpr.SortKey> newKeys = t.keys().stream()
-                        .map(k -> new BoundExpr.SortKey(child.oldToNew[k.colIndex()], k.ascending()))
+                        .map(k -> new BoundExpr.SortKey(child.oldToNew[k.colIndex()], k.ascending(), k.nullsFirst()))
                         .toList();
-                yield new PruneResult(new LogicalPlan.TopN(child.plan, newKeys, t.limit()), child.oldToNew);
+                yield new PruneResult(new LogicalPlan.TopN(child.plan, newKeys, t.limit(), t.offset()), child.oldToNew);
             }
             case LogicalPlan.Limit l -> {
                 PruneResult child = pruneProjectionsInternal(l.input(), needed);
-                yield new PruneResult(new LogicalPlan.Limit(child.plan, l.limit()), child.oldToNew);
+                yield new PruneResult(new LogicalPlan.Limit(child.plan, l.limit(), l.offset()), child.oldToNew);
             }
         };
     }

@@ -2,37 +2,35 @@ package com.duckdbj.exec;
 
 import com.duckdbj.plan.BoundExpr;
 import com.duckdbj.types.DataType;
-import com.duckdbj.vector.BooleanColumnVector;
-import com.duckdbj.vector.ColumnVector;
-import com.duckdbj.vector.DataChunk;
-import com.duckdbj.vector.DoubleColumnVector;
-import com.duckdbj.vector.IntColumnVector;
-import com.duckdbj.vector.LongColumnVector;
-import com.duckdbj.vector.SelectionVector;
-import com.duckdbj.vector.StringColumnVector;
 import java.util.List;
 
 /**
  * Bounded Top-N heap sink avoiding full sorting of large result sets (e.g., TPC-H Q3 LIMIT 10).
- * Keeps a thread-local max-heap (by sort order) of at most K rows and merges cleanly at pipeline end.
+ * Supports NULLS FIRST/LAST and OFFSET.
  */
 public final class TopNSink {
     private TopNSink() {}
 
     public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit) {
+        return topN(input, keys, limit, 0);
+    }
+
+    public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit, int offset) {
         int n = input.rowCount;
-        if (limit <= 0 || n == 0) {
+        int start = Math.max(0, offset);
+        if (limit <= 0 || n == 0 || start >= n) {
             return new ColumnarBuffer(input.types, 0);
         }
-        if (n <= limit * 4) {
-            return SortSink.sort(input, keys, limit);
+        long heapSizeLong = (long) limit + start;
+        if (heapSizeLong > n || heapSizeLong > 100_000L || n <= heapSizeLong * 4) {
+            return SortSink.sort(input, keys, limit, start);
         }
-        // Bounded max-heap of indices into input (root = worst row among current top K)
-        int[] heap = new int[limit];
+        int keep = (int) heapSizeLong;
+        int[] heap = new int[keep];
         int size = 0;
 
         for (int r = 0; r < n; r++) {
-            if (size < limit) {
+            if (size < keep) {
                 heap[size] = r;
                 siftUp(heap, size, input, keys);
                 size++;
@@ -42,16 +40,16 @@ public final class TopNSink {
             }
         }
 
-        // Extract top K rows in sorted order (sort the tiny K-element array)
         Integer[] sorted = new Integer[size];
         for (int i = 0; i < size; i++) sorted[i] = heap[i];
         java.util.Arrays.sort(sorted, (a, b) -> compare(input, keys, a, b));
 
+        int outN = Math.min(limit, Math.max(0, size - start));
         DataType[] types = input.types;
-        ColumnarBuffer out = new ColumnarBuffer(types, size);
-        out.rowCount = size;
-        for (int i = 0; i < size; i++) {
-            int src = sorted[i];
+        ColumnarBuffer out = new ColumnarBuffer(types, Math.max(1, outN));
+        out.rowCount = outN;
+        for (int i = 0; i < outN; i++) {
+            int src = sorted[start + i];
             for (int c = 0; c < types.length; c++) {
                 if (!input.isValid(c, src)) {
                     out.setNull(c, i);
@@ -72,8 +70,8 @@ public final class TopNSink {
 
     private static int compare(ColumnarBuffer buf, List<BoundExpr.SortKey> keys, int a, int b) {
         for (BoundExpr.SortKey k : keys) {
-            int c = buf.compareRows(k.colIndex(), a, b);
-            if (c != 0) return k.ascending() ? c : -c;
+            int c = SortSink.compareKey(buf, k, a, b);
+            if (c != 0) return c;
         }
         return 0;
     }

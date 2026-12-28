@@ -15,6 +15,7 @@ public final class PlanPrinter {
     private static void print(LogicalPlan plan, StringBuilder sb, int indent) {
         String pad = "  ".repeat(indent);
         switch (plan) {
+            case LogicalPlan.SingleRow sr -> sb.append(pad).append("SingleRow()\n");
             case LogicalPlan.Scan s -> {
                 sb.append(pad).append("Scan(").append(s.table().name).append(" AS ").append(s.alias())
                         .append(", rows=").append(s.table().rowCount())
@@ -65,18 +66,26 @@ public final class PlanPrinter {
             }
             case LogicalPlan.Sort s -> {
                 sb.append(pad).append("Sort(")
-                        .append(s.keys().stream().map(k -> s.outputNames()[k.colIndex()] + (k.ascending() ? " ASC" : " DESC")).collect(Collectors.joining(", ")))
+                        .append(s.keys().stream().map(k -> s.outputNames()[k.colIndex()]
+                                + (k.ascending() ? " ASC" : " DESC")
+                                + (k.nullsFirst() ? " NULLS FIRST" : "")).collect(Collectors.joining(", ")))
                         .append(")\n");
                 print(s.input(), sb, indent + 1);
             }
             case LogicalPlan.TopN t -> {
-                sb.append(pad).append("TopN(limit=").append(t.limit()).append(", keys=[")
-                        .append(t.keys().stream().map(k -> t.outputNames()[k.colIndex()] + (k.ascending() ? " ASC" : " DESC")).collect(Collectors.joining(", ")))
+                sb.append(pad).append("TopN(limit=").append(t.limit());
+                if (t.offset() > 0) sb.append(", offset=").append(t.offset());
+                sb.append(", keys=[")
+                        .append(t.keys().stream().map(k -> t.outputNames()[k.colIndex()]
+                                + (k.ascending() ? " ASC" : " DESC")
+                                + (k.nullsFirst() ? " NULLS FIRST" : "")).collect(Collectors.joining(", ")))
                         .append("])\n");
                 print(t.input(), sb, indent + 1);
             }
             case LogicalPlan.Limit l -> {
-                sb.append(pad).append("Limit(").append(l.limit()).append(")\n");
+                sb.append(pad).append("Limit(").append(l.limit());
+                if (l.offset() > 0) sb.append(", offset=").append(l.offset());
+                sb.append(")\n");
                 print(l.input(), sb, indent + 1);
             }
         }

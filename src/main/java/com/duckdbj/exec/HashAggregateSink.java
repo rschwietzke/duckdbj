@@ -157,14 +157,23 @@ public final class HashAggregateSink implements PhysicalSink {
         ColumnarBuffer buf = new ColumnarBuffer(outputTypes, Math.max(1, totalGroups));
         buf.rowCount = totalGroups;
         if (totalGroups > 0) {
+            boolean[] partHasNull = new boolean[RADIX_PARTS];
             futures.clear();
             for (int p = 0; p < RADIX_PARTS; p++) {
+                final int part = p;
                 final AggTable pt = mergedParts[p];
                 if (pt == null || pt.groupCount == 0) continue;
                 final int base = offsets[p];
-                futures.add(ctx.executor().submit(() -> pt.materializeInto(buf, base)));
+                futures.add(ctx.executor().submit(() -> partHasNull[part] = pt.materializeInto(buf, base, false)));
             }
             HashJoinBuildSink.waitAll(futures);
+            for (int p = 0; p < RADIX_PARTS; p++) {
+                AggTable pt = mergedParts[p];
+                if (pt == null || pt.groupCount == 0) continue;
+                if (partHasNull[p]) {
+                    pt.materializeNullsAndStrings(buf, offsets[p]);
+                }
+            }
         }
         this.outputBuffer = buf;
     }
@@ -172,6 +181,9 @@ public final class HashAggregateSink implements PhysicalSink {
     public ColumnarBuffer outputBuffer() {
         return outputBuffer;
     }
+
+    private static final int NULL_ONE_INT_HASH = 0x5bd1e995;
+    private static final long NULL_KEY_HASH_64 = 0x9e3779b97f4a7c15L;
 
     /**
      * Thread-local 16-way radix-partitioned ONE_INT aggregator.
@@ -183,6 +195,7 @@ public final class HashAggregateSink implements PhysicalSink {
         final int[] partGid = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         final int[] partCounts = new int[RADIX_PARTS];
         final int[] partOffsets = new int[RADIX_PARTS];
+        boolean hasNullKey = false;
 
         RadixOneIntState(boolean simd) {
             for (int p = 0; p < RADIX_PARTS; p++) {
@@ -196,37 +209,73 @@ public final class HashAggregateSink implements PhysicalSink {
             if (n == 0) return;
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
-            int[] keyData = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+            IntColumnVector kv = (IntColumnVector) chunk.vectors[groupKeyCols[0]];
+            int[] keyData = kv.data;
+            boolean allValid = kv.validity.allValid;
             Arrays.fill(partCounts, 0);
 
-            // Fast two-pass scatter into 16 L2-friendly partitions
-            if (idx == null) {
+            if (allValid && !hasNullKey) {
+                // Fast two-pass scatter into 16 L2-friendly partitions
+                if (idx == null) {
+                    for (int i = 0; i < n; i++) {
+                        int h = HashJoinTable.mix32(keyData[i]);
+                        partCounts[(h >>> 24) & RADIX_MASK]++;
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int h = HashJoinTable.mix32(keyData[idx[i]]);
+                        partCounts[(h >>> 24) & RADIX_MASK]++;
+                    }
+                }
+
+                int pos = 0;
+                for (int p = 0; p < RADIX_PARTS; p++) {
+                    partOffsets[p] = pos;
+                    pos += partCounts[p];
+                }
+                int[] writePos = Arrays.copyOf(partOffsets, RADIX_PARTS);
+
                 for (int i = 0; i < n; i++) {
-                    int h = HashJoinTable.mix32(keyData[i]);
-                    partCounts[(h >>> 24) & RADIX_MASK]++;
+                    int r = idx != null ? idx[i] : i;
+                    int k = keyData[r];
+                    int h = HashJoinTable.mix32(k);
+                    int p = (h >>> 24) & RADIX_MASK;
+                    int slot = writePos[p]++;
+                    partRowIdx[slot] = r;
+                    partGid[slot] = parts[p].lookupOrInsertOneInt(k, h);
                 }
             } else {
                 for (int i = 0; i < n; i++) {
-                    int h = HashJoinTable.mix32(keyData[idx[i]]);
+                    int r = idx != null ? idx[i] : i;
+                    int h = (!allValid && !kv.validity.isValid(r))
+                            ? NULL_ONE_INT_HASH
+                            : HashJoinTable.mix32(keyData[r]);
                     partCounts[(h >>> 24) & RADIX_MASK]++;
                 }
-            }
+                int pos = 0;
+                for (int p = 0; p < RADIX_PARTS; p++) {
+                    partOffsets[p] = pos;
+                    pos += partCounts[p];
+                }
+                int[] writePos = Arrays.copyOf(partOffsets, RADIX_PARTS);
 
-            int pos = 0;
-            for (int p = 0; p < RADIX_PARTS; p++) {
-                partOffsets[p] = pos;
-                pos += partCounts[p];
-            }
-            int[] writePos = Arrays.copyOf(partOffsets, RADIX_PARTS);
-
-            for (int i = 0; i < n; i++) {
-                int r = idx != null ? idx[i] : i;
-                int k = keyData[r];
-                int h = HashJoinTable.mix32(k);
-                int p = (h >>> 24) & RADIX_MASK;
-                int slot = writePos[p]++;
-                partRowIdx[slot] = r;
-                partGid[slot] = parts[p].lookupOrInsertOneInt(k, h);
+                for (int i = 0; i < n; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    if (!allValid && !kv.validity.isValid(r)) {
+                        hasNullKey = true;
+                        int p = (NULL_ONE_INT_HASH >>> 24) & RADIX_MASK;
+                        int slot = writePos[p]++;
+                        partRowIdx[slot] = r;
+                        partGid[slot] = parts[p].lookupOrInsertNullOneInt();
+                    } else {
+                        int k = keyData[r];
+                        int h = HashJoinTable.mix32(k);
+                        int p = (h >>> 24) & RADIX_MASK;
+                        int slot = writePos[p]++;
+                        partRowIdx[slot] = r;
+                        partGid[slot] = parts[p].lookupOrInsertOneInt(k, h);
+                    }
+                }
             }
 
             // Accumulate per partition in tight sequential loops
@@ -261,12 +310,15 @@ public final class HashAggregateSink implements PhysicalSink {
         int[][] strOffsets;
         int[][] strLengths;
         int[] strBytesUsed;
+        boolean[][] keyIsNull; // lazily allocated per group key col on first NULL
 
         // Agg states (SoA)
         double[][] doubleStates;
         long[][] longStates;
         long[][] countStates;
         int[][] intStates;
+        byte[][] boolStates;
+        byte[][][] aggStrValues; // for VARCHAR MIN/MAX
 
         // Per-chunk dictionary direct-lookup cache
         byte[][] lastDict0;
@@ -291,6 +343,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 this.strOffsets = new int[gCount][];
                 this.strLengths = new int[gCount][];
                 this.strBytesUsed = new int[gCount];
+                this.keyIsNull = new boolean[gCount][];
 
                 for (int g = 0; g < gCount; g++) {
                     switch (groupTypes[g]) {
@@ -311,6 +364,8 @@ public final class HashAggregateSink implements PhysicalSink {
             this.longStates = new long[aCount][];
             this.countStates = new long[aCount][];
             this.intStates = new int[aCount][];
+            this.boolStates = new byte[aCount][];
+            this.aggStrValues = new byte[aCount][][];
             for (int a = 0; a < aCount; a++) {
                 BoundExpr.AggSpec spec = aggs.get(a);
                 DataType argType = spec.arg() != null ? spec.arg().type() : DataType.BIGINT;
@@ -326,6 +381,8 @@ public final class HashAggregateSink implements PhysicalSink {
                     case MIN, MAX -> {
                         if (argType == DataType.DOUBLE) doubleStates[a] = new double[capacity];
                         else if (argType == DataType.BIGINT) longStates[a] = new long[capacity];
+                        else if (argType == DataType.BOOLEAN) boolStates[a] = new byte[capacity];
+                        else if (argType == DataType.VARCHAR) aggStrValues[a] = new byte[capacity][];
                         else intStates[a] = new int[capacity];
                     }
                     case COUNT, COUNT_STAR -> {}
@@ -355,6 +412,7 @@ public final class HashAggregateSink implements PhysicalSink {
                             strLengths[g] = Arrays.copyOf(strLengths[g], newCap);
                         }
                     }
+                    if (keyIsNull[g] != null) keyIsNull[g] = Arrays.copyOf(keyIsNull[g], newCap);
                 }
             }
             for (int a = 0; a < aCount; a++) {
@@ -362,8 +420,30 @@ public final class HashAggregateSink implements PhysicalSink {
                 if (doubleStates[a] != null) doubleStates[a] = Arrays.copyOf(doubleStates[a], newCap);
                 if (longStates[a] != null) longStates[a] = Arrays.copyOf(longStates[a], newCap);
                 if (intStates[a] != null) intStates[a] = Arrays.copyOf(intStates[a], newCap);
+                if (boolStates[a] != null) boolStates[a] = Arrays.copyOf(boolStates[a], newCap);
+                if (aggStrValues[a] != null) aggStrValues[a] = Arrays.copyOf(aggStrValues[a], newCap);
             }
             capacity = newCap;
+        }
+
+        void markKeyNull(int g, int gid) {
+            if (keyIsNull[g] == null) keyIsNull[g] = new boolean[capacity];
+            keyIsNull[g][gid] = true;
+        }
+
+        boolean hasAnyNullKeyState() {
+            if (keyIsNull == null) return false;
+            for (int g = 0; g < gCount; g++) {
+                if (keyIsNull[g] != null) return true;
+            }
+            return false;
+        }
+
+        boolean chunkHasNullKeys(DataChunk chunk) {
+            for (int g = 0; g < gCount; g++) {
+                if (!chunk.vectors[groupKeyCols[g]].validity.allValid) return true;
+            }
+            return false;
         }
 
         void rehash(int newSlotCap) {
@@ -387,10 +467,14 @@ public final class HashAggregateSink implements PhysicalSink {
                     if (doubleStates[a] != null) doubleStates[a][gid] = Double.POSITIVE_INFINITY;
                     else if (longStates[a] != null) longStates[a][gid] = Long.MAX_VALUE;
                     else if (intStates[a] != null) intStates[a][gid] = Integer.MAX_VALUE;
+                    else if (boolStates[a] != null) boolStates[a][gid] = 1;
+                    else if (aggStrValues[a] != null) aggStrValues[a][gid] = null;
                 } else if (fn == BoundExpr.AggSpec.AggFunc.MAX) {
                     if (doubleStates[a] != null) doubleStates[a][gid] = Double.NEGATIVE_INFINITY;
                     else if (longStates[a] != null) longStates[a][gid] = Long.MIN_VALUE;
                     else if (intStates[a] != null) intStates[a][gid] = Integer.MIN_VALUE;
+                    else if (boolStates[a] != null) boolStates[a][gid] = 0;
+                    else if (aggStrValues[a] != null) aggStrValues[a][gid] = null;
                 } else {
                     if (doubleStates[a] != null) doubleStates[a][gid] = 0.0;
                     if (longStates[a] != null) longStates[a][gid] = 0L;
@@ -399,6 +483,7 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         int lookupOrInsertOneInt(int k, int h) {
+            if (keyIsNull[0] != null) return lookupOrInsertOneIntNullSafe(k, h);
             int s = h & slotMask;
             int[] k0 = intKeys[0];
             while (true) {
@@ -417,6 +502,54 @@ public final class HashAggregateSink implements PhysicalSink {
             slots[s] = found;
             hashes[found] = h;
             intKeys[0][found] = k;
+            initAggRow(found);
+            return found;
+        }
+
+        int lookupOrInsertOneIntNullSafe(int k, int h) {
+            int s = h & slotMask;
+            int[] k0 = intKeys[0];
+            boolean[] n0 = keyIsNull[0];
+            while (true) {
+                int gid = slots[s];
+                if (gid == -1) break;
+                if (!n0[gid] && k0[gid] == k) return gid;
+                s = (s + 1) & slotMask;
+            }
+            if ((groupCount + 1) * 2 >= slots.length) {
+                rehash(slots.length * 2);
+                s = h & slotMask;
+                while (slots[s] != -1) s = (s + 1) & slotMask;
+            }
+            int found = groupCount++;
+            ensureGroupCount(groupCount);
+            slots[s] = found;
+            hashes[found] = h;
+            intKeys[0][found] = k;
+            initAggRow(found);
+            return found;
+        }
+
+        int lookupOrInsertNullOneInt() {
+            int h = NULL_ONE_INT_HASH;
+            int s = h & slotMask;
+            boolean[] n0 = keyIsNull[0];
+            while (true) {
+                int gid = slots[s];
+                if (gid == -1) break;
+                if (n0 != null && n0[gid]) return gid;
+                s = (s + 1) & slotMask;
+            }
+            if ((groupCount + 1) * 2 >= slots.length) {
+                rehash(slots.length * 2);
+                s = h & slotMask;
+                while (slots[s] != -1) s = (s + 1) & slotMask;
+            }
+            int found = groupCount++;
+            ensureGroupCount(groupCount);
+            slots[s] = found;
+            hashes[found] = h;
+            markKeyNull(0, found);
             initAggRow(found);
             return found;
         }
@@ -446,6 +579,12 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         private void sinkTwoInt(DataChunk chunk, int n) {
+            if (keyIsNull[0] != null || keyIsNull[1] != null
+                    || !chunk.vectors[groupKeyCols[0]].validity.allValid
+                    || !chunk.vectors[groupKeyCols[1]].validity.allValid) {
+                sinkGeneral(chunk, n);
+                return;
+            }
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
@@ -488,6 +627,13 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         private void sinkThreeInt(DataChunk chunk, int n) {
+            if (keyIsNull[0] != null || keyIsNull[1] != null || keyIsNull[2] != null
+                    || !chunk.vectors[groupKeyCols[0]].validity.allValid
+                    || !chunk.vectors[groupKeyCols[1]].validity.allValid
+                    || !chunk.vectors[groupKeyCols[2]].validity.allValid) {
+                sinkGeneral(chunk, n);
+                return;
+            }
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
@@ -532,6 +678,12 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         private void sinkStrInt(DataChunk chunk, int n) {
+            if (keyIsNull[0] != null || keyIsNull[1] != null
+                    || !chunk.vectors[groupKeyCols[0]].validity.allValid
+                    || !chunk.vectors[groupKeyCols[1]].validity.allValid) {
+                sinkGeneral(chunk, n);
+                return;
+            }
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             StringColumnVector sv0 = (StringColumnVector) chunk.vectors[groupKeyCols[0]];
@@ -638,7 +790,7 @@ public final class HashAggregateSink implements PhysicalSink {
 
         private boolean sinkOneDictString(DataChunk chunk, int n) {
             StringColumnVector sv0 = (StringColumnVector) chunk.vectors[groupKeyCols[0]];
-            if (!sv0.isDictionaryEncoded || !sv0.validity.allValid || sv0.dictSize > 4096) {
+            if (keyIsNull[0] != null || !sv0.isDictionaryEncoded || !sv0.validity.allValid || sv0.dictSize > 4096) {
                 return false;
             }
             byte[][] d0 = sv0.dictValues;
@@ -681,7 +833,8 @@ public final class HashAggregateSink implements PhysicalSink {
         private boolean sinkTwoDictStrings(DataChunk chunk, int n) {
             StringColumnVector sv0 = (StringColumnVector) chunk.vectors[groupKeyCols[0]];
             StringColumnVector sv1 = (StringColumnVector) chunk.vectors[groupKeyCols[1]];
-            if (!sv0.isDictionaryEncoded || !sv1.isDictionaryEncoded
+            if (keyIsNull[0] != null || keyIsNull[1] != null
+                    || !sv0.isDictionaryEncoded || !sv1.isDictionaryEncoded
                     || !sv0.validity.allValid || !sv1.validity.allValid) {
                 return false;
             }
@@ -739,6 +892,12 @@ public final class HashAggregateSink implements PhysicalSink {
                 switch (spec.func()) {
                     case COUNT_STAR -> countStates[a][0] += n;
                     case COUNT -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                countStates[a][0] += n;
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (v.validity.allValid) countStates[a][0] += n;
                         else {
@@ -748,6 +907,14 @@ public final class HashAggregateSink implements PhysicalSink {
                         }
                     }
                     case SUM, AVG -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                if (doubleStates[a] != null) doubleStates[a][0] += c.asDouble() * n;
+                                else longStates[a][0] += c.asLong() * n;
+                                countStates[a][0] += n;
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (doubleStates[a] != null) {
                             if (sel == null && v.validity.allValid && v instanceof DoubleColumnVector dv) {
@@ -785,28 +952,84 @@ public final class HashAggregateSink implements PhysicalSink {
                     }
                     case MIN, MAX -> {
                         boolean isMin = spec.func() == BoundExpr.AggSpec.AggFunc.MIN;
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                updateMinMaxConst(a, 0, isMin, c, n);
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         for (int i = 0; i < n; i++) {
                             int r = idx != null ? idx[i] : i;
                             if (!v.validity.allValid && !v.validity.isValid(r)) continue;
-                            countStates[a][0]++;
-                            if (doubleStates[a] != null) {
-                                double x = ((DoubleColumnVector) v).data[r];
-                                if (isMin ? x < doubleStates[a][0] : x > doubleStates[a][0]) doubleStates[a][0] = x;
-                            } else if (longStates[a] != null) {
-                                long x = ((LongColumnVector) v).data[r];
-                                if (isMin ? x < longStates[a][0] : x > longStates[a][0]) longStates[a][0] = x;
-                            } else {
-                                int x = ((IntColumnVector) v).data[r];
-                                if (isMin ? x < intStates[a][0] : x > intStates[a][0]) intStates[a][0] = x;
-                            }
+                            updateMinMaxRow(a, 0, isMin, v, r);
                         }
                     }
                 }
             }
         }
 
+        private void updateMinMaxConst(int a, int gid, boolean isMin, BoundExpr.Const c, int countInc) {
+            boolean first = countStates[a][gid] == 0;
+            countStates[a][gid] += countInc;
+            if (doubleStates[a] != null) {
+                double x = c.asDouble();
+                if (first || (isMin ? x < doubleStates[a][gid] : x > doubleStates[a][gid])) doubleStates[a][gid] = x;
+            } else if (longStates[a] != null) {
+                long x = c.asLong();
+                if (first || (isMin ? x < longStates[a][gid] : x > longStates[a][gid])) longStates[a][gid] = x;
+            } else if (boolStates[a] != null) {
+                byte x = (byte) (c.asBool() ? 1 : 0);
+                if (first || (isMin ? x < boolStates[a][gid] : x > boolStates[a][gid])) boolStates[a][gid] = x;
+            } else if (aggStrValues[a] != null) {
+                byte[] x = c.stringBytes();
+                byte[] cur = aggStrValues[a][gid];
+                if (first || cur == null || (isMin ? Arrays.compareUnsigned(x, cur) < 0 : Arrays.compareUnsigned(x, cur) > 0)) {
+                    aggStrValues[a][gid] = x;
+                }
+            } else {
+                int x = c.asInt();
+                if (first || (isMin ? x < intStates[a][gid] : x > intStates[a][gid])) intStates[a][gid] = x;
+            }
+        }
+
+        private void updateMinMaxRow(int a, int gid, boolean isMin, ColumnVector v, int r) {
+            boolean first = countStates[a][gid] == 0;
+            countStates[a][gid]++;
+            if (doubleStates[a] != null) {
+                double x = ((DoubleColumnVector) v).data[r];
+                if (first || (isMin ? x < doubleStates[a][gid] : x > doubleStates[a][gid])) doubleStates[a][gid] = x;
+            } else if (longStates[a] != null) {
+                long x = ((LongColumnVector) v).data[r];
+                if (first || (isMin ? x < longStates[a][gid] : x > longStates[a][gid])) longStates[a][gid] = x;
+            } else if (boolStates[a] != null) {
+                byte x = ((BooleanColumnVector) v).data[r];
+                if (first || (isMin ? x < boolStates[a][gid] : x > boolStates[a][gid])) boolStates[a][gid] = x;
+            } else if (aggStrValues[a] != null) {
+                StringColumnVector sv = (StringColumnVector) v;
+                byte[] b = sv.getBytesRef(r);
+                int off = sv.getOffset(r);
+                int len = sv.getLength(r);
+                byte[] cur = aggStrValues[a][gid];
+                if (first || cur == null) {
+                    aggStrValues[a][gid] = Arrays.copyOfRange(b, off, off + len);
+                } else {
+                    int cmp = Arrays.compareUnsigned(b, off, off + len, cur, 0, cur.length);
+                    if (isMin ? cmp < 0 : cmp > 0) {
+                        aggStrValues[a][gid] = Arrays.copyOfRange(b, off, off + len);
+                    }
+                }
+            } else {
+                int x = ((IntColumnVector) v).data[r];
+                if (first || (isMin ? x < intStates[a][gid] : x > intStates[a][gid])) intStates[a][gid] = x;
+            }
+        }
+
         private void sinkOneInt(DataChunk chunk, int n) {
+            if (keyIsNull[0] != null || !chunk.vectors[groupKeyCols[0]].validity.allValid) {
+                sinkGeneral(chunk, n);
+                return;
+            }
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             int[] keyData = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
@@ -869,6 +1092,12 @@ public final class HashAggregateSink implements PhysicalSink {
                         for (int i = off; i < end; i++) cntArr[partGids[i]]++;
                     }
                     case COUNT -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                for (int i = off; i < end; i++) cntArr[partGids[i]]++;
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (v.validity.allValid) {
                             for (int i = off; i < end; i++) cntArr[partGids[i]]++;
@@ -879,6 +1108,28 @@ public final class HashAggregateSink implements PhysicalSink {
                         }
                     }
                     case SUM, AVG -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                if (doubleStates[a] != null) {
+                                    double cv = c.asDouble();
+                                    double[] ds = doubleStates[a];
+                                    for (int i = off; i < end; i++) {
+                                        int g = partGids[i];
+                                        ds[g] += cv;
+                                        cntArr[g]++;
+                                    }
+                                } else {
+                                    long cv = c.asLong();
+                                    long[] ls = longStates[a];
+                                    for (int i = off; i < end; i++) {
+                                        int g = partGids[i];
+                                        ls[g] += cv;
+                                        cntArr[g]++;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (doubleStates[a] != null) {
                             double[] ds = doubleStates[a];
@@ -911,22 +1162,17 @@ public final class HashAggregateSink implements PhysicalSink {
                     }
                     case MIN, MAX -> {
                         boolean isMin = spec.func() == BoundExpr.AggSpec.AggFunc.MIN;
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                for (int i = off; i < end; i++) updateMinMaxConst(a, partGids[i], isMin, c, 1);
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         for (int i = off; i < end; i++) {
                             int r = rowIdx[i];
                             if (!v.validity.allValid && !v.validity.isValid(r)) continue;
-                            int g = partGids[i];
-                            cntArr[g]++;
-                            if (doubleStates[a] != null) {
-                                double x = ((DoubleColumnVector) v).data[r];
-                                if (isMin ? x < doubleStates[a][g] : x > doubleStates[a][g]) doubleStates[a][g] = x;
-                            } else if (longStates[a] != null) {
-                                long x = ((LongColumnVector) v).data[r];
-                                if (isMin ? x < longStates[a][g] : x > longStates[a][g]) longStates[a][g] = x;
-                            } else {
-                                int x = ((IntColumnVector) v).data[r];
-                                if (isMin ? x < intStates[a][g] : x > intStates[a][g]) intStates[a][g] = x;
-                            }
+                            updateMinMaxRow(a, partGids[i], isMin, v, r);
                         }
                     }
                 }
@@ -943,6 +1189,12 @@ public final class HashAggregateSink implements PhysicalSink {
                         for (int i = 0; i < n; i++) cnt[gids[i]]++;
                     }
                     case COUNT -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                for (int i = 0; i < n; i++) cnt[gids[i]]++;
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (v.validity.allValid) {
                             for (int i = 0; i < n; i++) cnt[gids[i]]++;
@@ -953,6 +1205,28 @@ public final class HashAggregateSink implements PhysicalSink {
                         }
                     }
                     case SUM, AVG -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                if (doubleStates[a] != null) {
+                                    double cv = c.asDouble();
+                                    double[] ds = doubleStates[a];
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        ds[g] += cv;
+                                        cnt[g]++;
+                                    }
+                                } else {
+                                    long cv = c.asLong();
+                                    long[] ls = longStates[a];
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        ls[g] += cv;
+                                        cnt[g]++;
+                                    }
+                                }
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         if (doubleStates[a] != null) {
                             double[] ds = doubleStates[a];
@@ -993,22 +1267,17 @@ public final class HashAggregateSink implements PhysicalSink {
                     }
                     case MIN, MAX -> {
                         boolean isMin = spec.func() == BoundExpr.AggSpec.AggFunc.MIN;
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                for (int i = 0; i < n; i++) updateMinMaxConst(a, gids[i], isMin, c, 1);
+                            }
+                            break;
+                        }
                         ColumnVector v = chunk.vectors[col];
                         for (int i = 0; i < n; i++) {
                             int r = idx != null ? idx[i] : i;
                             if (!v.validity.allValid && !v.validity.isValid(r)) continue;
-                            int g = gids[i];
-                            cnt[g]++;
-                            if (doubleStates[a] != null) {
-                                double x = ((DoubleColumnVector) v).data[r];
-                                if (isMin ? x < doubleStates[a][g] : x > doubleStates[a][g]) doubleStates[a][g] = x;
-                            } else if (longStates[a] != null) {
-                                long x = ((LongColumnVector) v).data[r];
-                                if (isMin ? x < longStates[a][g] : x > longStates[a][g]) longStates[a][g] = x;
-                            } else {
-                                int x = ((IntColumnVector) v).data[r];
-                                if (isMin ? x < intStates[a][g] : x > intStates[a][g]) intStates[a][g] = x;
-                            }
+                            updateMinMaxRow(a, gids[i], isMin, v, r);
                         }
                     }
                 }
@@ -1019,16 +1288,24 @@ public final class HashAggregateSink implements PhysicalSink {
             long h = 0xcbf29ce484222325L;
             for (int g = 0; g < gCount; g++) {
                 ColumnVector v = chunk.vectors[groupKeyCols[g]];
-                long kh = switch (groupTypes[g]) {
-                    case INTEGER, DATE -> HashJoinTable.mix64(((IntColumnVector) v).data[row]);
-                    case BIGINT -> HashJoinTable.mix64(((LongColumnVector) v).data[row]);
-                    case DOUBLE -> HashJoinTable.mix64(Double.doubleToRawLongBits(((DoubleColumnVector) v).data[row]));
-                    case BOOLEAN -> ((BooleanColumnVector) v).data[row];
-                    case VARCHAR -> {
-                        StringColumnVector sv = (StringColumnVector) v;
-                        yield StringColumnVector.hashBytes(sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row));
-                    }
-                };
+                long kh;
+                if (!v.validity.allValid && !v.validity.isValid(row)) {
+                    kh = NULL_KEY_HASH_64;
+                } else {
+                    kh = switch (groupTypes[g]) {
+                        case INTEGER, DATE -> HashJoinTable.mix64(((IntColumnVector) v).data[row]);
+                        case BIGINT -> HashJoinTable.mix64(((LongColumnVector) v).data[row]);
+                        case DOUBLE -> {
+                            double d = ((DoubleColumnVector) v).data[row];
+                            yield HashJoinTable.mix64(d == 0.0 ? 0L : Double.doubleToRawLongBits(d));
+                        }
+                        case BOOLEAN -> ((BooleanColumnVector) v).data[row];
+                        case VARCHAR -> {
+                            StringColumnVector sv = (StringColumnVector) v;
+                            yield StringColumnVector.hashBytes(sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row));
+                        }
+                    };
+                }
                 h = HashJoinTable.mix64(h ^ kh);
             }
             return h;
@@ -1037,10 +1314,20 @@ public final class HashAggregateSink implements PhysicalSink {
         private boolean keysEqualChunk(int gid, DataChunk chunk, int row) {
             for (int g = 0; g < gCount; g++) {
                 ColumnVector v = chunk.vectors[groupKeyCols[g]];
+                boolean kNull = keyIsNull[g] != null && keyIsNull[g][gid];
+                boolean cNull = !v.validity.allValid && !v.validity.isValid(row);
+                if (kNull || cNull) {
+                    if (kNull != cNull) return false;
+                    continue;
+                }
                 boolean eq = switch (groupTypes[g]) {
                     case INTEGER, DATE -> intKeys[g][gid] == ((IntColumnVector) v).data[row];
                     case BIGINT -> longKeys[g][gid] == ((LongColumnVector) v).data[row];
-                    case DOUBLE -> doubleKeys[g][gid] == ((DoubleColumnVector) v).data[row];
+                    case DOUBLE -> {
+                        double a = doubleKeys[g][gid];
+                        double b = ((DoubleColumnVector) v).data[row];
+                        yield a == b || (Double.isNaN(a) && Double.isNaN(b));
+                    }
                     case BOOLEAN -> boolKeys[g][gid] == ((BooleanColumnVector) v).data[row];
                     case VARCHAR -> {
                         StringColumnVector sv = (StringColumnVector) v;
@@ -1059,6 +1346,10 @@ public final class HashAggregateSink implements PhysicalSink {
         private void storeChunkKeys(int gid, DataChunk chunk, int row) {
             for (int g = 0; g < gCount; g++) {
                 ColumnVector v = chunk.vectors[groupKeyCols[g]];
+                if (!v.validity.allValid && !v.validity.isValid(row)) {
+                    markKeyNull(g, gid);
+                    continue;
+                }
                 switch (groupTypes[g]) {
                     case INTEGER, DATE -> intKeys[g][gid] = ((IntColumnVector) v).data[row];
                     case BIGINT -> longKeys[g][gid] = ((LongColumnVector) v).data[row];
@@ -1085,10 +1376,20 @@ public final class HashAggregateSink implements PhysicalSink {
 
         private boolean keysEqualTable(int gid, AggTable other, int ogid) {
             for (int g = 0; g < gCount; g++) {
+                boolean kNull = keyIsNull[g] != null && keyIsNull[g][gid];
+                boolean oNull = other.keyIsNull[g] != null && other.keyIsNull[g][ogid];
+                if (kNull || oNull) {
+                    if (kNull != oNull) return false;
+                    continue;
+                }
                 boolean eq = switch (groupTypes[g]) {
                     case INTEGER, DATE -> intKeys[g][gid] == other.intKeys[g][ogid];
                     case BIGINT -> longKeys[g][gid] == other.longKeys[g][ogid];
-                    case DOUBLE -> doubleKeys[g][gid] == other.doubleKeys[g][ogid];
+                    case DOUBLE -> {
+                        double a = doubleKeys[g][gid];
+                        double b = other.doubleKeys[g][ogid];
+                        yield a == b || (Double.isNaN(a) && Double.isNaN(b));
+                    }
                     case BOOLEAN -> boolKeys[g][gid] == other.boolKeys[g][ogid];
                     case VARCHAR -> {
                         int l1 = strLengths[g][gid];
@@ -1108,6 +1409,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 mergeAggRow(0, other, 0);
                 return;
             }
+            boolean fastOneInt = isOneInt && keyIsNull[0] == null && other.keyIsNull[0] == null;
             for (int og = 0; og < other.groupCount; og++) {
                 long h = other.hashes[og];
                 int s = ((int) h) & slotMask;
@@ -1115,7 +1417,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 while (true) {
                     int gid = slots[s];
                     if (gid == -1) break;
-                    if (isOneInt ? (intKeys[0][gid] == other.intKeys[0][og])
+                    if (fastOneInt ? (intKeys[0][gid] == other.intKeys[0][og])
                             : (hashes[gid] == h && keysEqualTable(gid, other, og))) {
                         found = gid;
                         break;
@@ -1133,6 +1435,11 @@ public final class HashAggregateSink implements PhysicalSink {
                     slots[s] = found;
                     hashes[found] = h;
                     for (int g = 0; g < gCount; g++) {
+                        if (other.keyIsNull[g] != null && other.keyIsNull[g][og]) {
+                            markKeyNull(g, found);
+                            fastOneInt = false;
+                            continue;
+                        }
                         switch (groupTypes[g]) {
                             case INTEGER, DATE -> intKeys[g][found] = other.intKeys[g][og];
                             case BIGINT -> longKeys[g][found] = other.longKeys[g][og];
@@ -1157,19 +1464,30 @@ public final class HashAggregateSink implements PhysicalSink {
                         if (longStates[a] != null) longStates[a][gid] += other.longStates[a][ogid];
                         countStates[a][gid] += other.countStates[a][ogid];
                     }
-                    case MIN -> {
+                    case MIN, MAX -> {
                         if (other.countStates[a][ogid] == 0) break;
+                        boolean isMin = fn == BoundExpr.AggSpec.AggFunc.MIN;
+                        boolean first = countStates[a][gid] == 0;
                         countStates[a][gid] += other.countStates[a][ogid];
-                        if (doubleStates[a] != null) doubleStates[a][gid] = Math.min(doubleStates[a][gid], other.doubleStates[a][ogid]);
-                        else if (longStates[a] != null) longStates[a][gid] = Math.min(longStates[a][gid], other.longStates[a][ogid]);
-                        else if (intStates[a] != null) intStates[a][gid] = Math.min(intStates[a][gid], other.intStates[a][ogid]);
-                    }
-                    case MAX -> {
-                        if (other.countStates[a][ogid] == 0) break;
-                        countStates[a][gid] += other.countStates[a][ogid];
-                        if (doubleStates[a] != null) doubleStates[a][gid] = Math.max(doubleStates[a][gid], other.doubleStates[a][ogid]);
-                        else if (longStates[a] != null) longStates[a][gid] = Math.max(longStates[a][gid], other.longStates[a][ogid]);
-                        else if (intStates[a] != null) intStates[a][gid] = Math.max(intStates[a][gid], other.intStates[a][ogid]);
+                        if (doubleStates[a] != null) {
+                            double o = other.doubleStates[a][ogid];
+                            if (first || (isMin ? o < doubleStates[a][gid] : o > doubleStates[a][gid])) doubleStates[a][gid] = o;
+                        } else if (longStates[a] != null) {
+                            long o = other.longStates[a][ogid];
+                            if (first || (isMin ? o < longStates[a][gid] : o > longStates[a][gid])) longStates[a][gid] = o;
+                        } else if (boolStates[a] != null) {
+                            byte o = other.boolStates[a][ogid];
+                            if (first || (isMin ? o < boolStates[a][gid] : o > boolStates[a][gid])) boolStates[a][gid] = o;
+                        } else if (aggStrValues[a] != null) {
+                            byte[] o = other.aggStrValues[a][ogid];
+                            byte[] cur = aggStrValues[a][gid];
+                            if (o != null && (first || cur == null || (isMin ? Arrays.compareUnsigned(o, cur) < 0 : Arrays.compareUnsigned(o, cur) > 0))) {
+                                aggStrValues[a][gid] = o;
+                            }
+                        } else if (intStates[a] != null) {
+                            int o = other.intStates[a][ogid];
+                            if (first || (isMin ? o < intStates[a][gid] : o > intStates[a][gid])) intStates[a][gid] = o;
+                        }
                     }
                 }
             }
@@ -1183,16 +1501,41 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         void materializeInto(ColumnarBuffer buf, int baseRow) {
+            materializeInto(buf, baseRow, true);
+        }
+
+        boolean materializeInto(ColumnarBuffer buf, int baseRow, boolean writeNullsAndStrings) {
+            boolean needsPostPass = false;
             for (int g = 0; g < gCount; g++) {
+                boolean[] nulls = keyIsNull[g];
                 switch (groupTypes[g]) {
                     case INTEGER, DATE -> System.arraycopy(intKeys[g], 0, buf.intCols[g], baseRow, groupCount);
                     case BIGINT -> System.arraycopy(longKeys[g], 0, buf.longCols[g], baseRow, groupCount);
                     case DOUBLE -> System.arraycopy(doubleKeys[g], 0, buf.doubleCols[g], baseRow, groupCount);
                     case BOOLEAN -> System.arraycopy(boolKeys[g], 0, buf.boolCols[g], baseRow, groupCount);
                     case VARCHAR -> {
-                        for (int r = 0; r < groupCount; r++) {
-                            buf.appendStringRaw(g, baseRow + r, strBytes[g], strOffsets[g][r], strLengths[g][r]);
+                        if (writeNullsAndStrings) {
+                            for (int r = 0; r < groupCount; r++) {
+                                if (nulls != null && nulls[r]) {
+                                    buf.setNull(g, baseRow + r);
+                                    buf.strOffsets[g][baseRow + r] = buf.strBytesUsed[g];
+                                    buf.strLengths[g][baseRow + r] = 0;
+                                } else {
+                                    buf.appendStringRaw(g, baseRow + r, strBytes[g], strOffsets[g][r], strLengths[g][r]);
+                                }
+                            }
+                        } else {
+                            needsPostPass = true;
                         }
+                    }
+                }
+                if (nulls != null && groupTypes[g] != DataType.VARCHAR) {
+                    if (writeNullsAndStrings) {
+                        for (int r = 0; r < groupCount; r++) {
+                            if (nulls[r]) buf.setNull(g, baseRow + r);
+                        }
+                    } else {
+                        needsPostPass = true;
                     }
                 }
             }
@@ -1204,29 +1547,91 @@ public final class HashAggregateSink implements PhysicalSink {
                     case SUM -> {
                         if (doubleStates[a] != null) {
                             for (int r = 0; r < groupCount; r++) {
-                                if (countStates[a][r] == 0) buf.setNull(outCol, baseRow + r);
-                                else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
+                                if (countStates[a][r] == 0) {
+                                    if (writeNullsAndStrings) buf.setNull(outCol, baseRow + r);
+                                    else needsPostPass = true;
+                                } else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
                             }
                         } else {
                             for (int r = 0; r < groupCount; r++) {
-                                if (countStates[a][r] == 0) buf.setNull(outCol, baseRow + r);
-                                else buf.longCols[outCol][baseRow + r] = longStates[a][r];
+                                if (countStates[a][r] == 0) {
+                                    if (writeNullsAndStrings) buf.setNull(outCol, baseRow + r);
+                                    else needsPostPass = true;
+                                } else buf.longCols[outCol][baseRow + r] = longStates[a][r];
                             }
                         }
                     }
                     case AVG -> {
                         for (int r = 0; r < groupCount; r++) {
-                            if (countStates[a][r] == 0) buf.setNull(outCol, baseRow + r);
-                            else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r] / countStates[a][r];
+                            if (countStates[a][r] == 0) {
+                                if (writeNullsAndStrings) buf.setNull(outCol, baseRow + r);
+                                else needsPostPass = true;
+                            } else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r] / countStates[a][r];
                         }
                     }
                     case MIN, MAX -> {
-                        for (int r = 0; r < groupCount; r++) {
-                            if (countStates[a][r] == 0) buf.setNull(outCol, baseRow + r);
-                            else if (doubleStates[a] != null) buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
-                            else if (longStates[a] != null) buf.longCols[outCol][baseRow + r] = longStates[a][r];
-                            else buf.intCols[outCol][baseRow + r] = intStates[a][r];
+                        if (aggStrValues[a] != null && !writeNullsAndStrings) {
+                            needsPostPass = true;
+                            break;
                         }
+                        for (int r = 0; r < groupCount; r++) {
+                            if (countStates[a][r] == 0) {
+                                if (writeNullsAndStrings) {
+                                    buf.setNull(outCol, baseRow + r);
+                                    if (aggStrValues[a] != null) {
+                                        buf.strOffsets[outCol][baseRow + r] = buf.strBytesUsed[outCol];
+                                        buf.strLengths[outCol][baseRow + r] = 0;
+                                    }
+                                } else {
+                                    needsPostPass = true;
+                                }
+                            } else if (doubleStates[a] != null) buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
+                            else if (longStates[a] != null) buf.longCols[outCol][baseRow + r] = longStates[a][r];
+                            else if (boolStates[a] != null) buf.boolCols[outCol][baseRow + r] = boolStates[a][r];
+                            else if (aggStrValues[a] != null) {
+                                byte[] s = aggStrValues[a][r];
+                                buf.appendStringRaw(outCol, baseRow + r, s, 0, s.length);
+                            } else buf.intCols[outCol][baseRow + r] = intStates[a][r];
+                        }
+                    }
+                }
+            }
+            return needsPostPass;
+        }
+
+        void materializeNullsAndStrings(ColumnarBuffer buf, int baseRow) {
+            for (int g = 0; g < gCount; g++) {
+                boolean[] nulls = keyIsNull[g];
+                if (groupTypes[g] == DataType.VARCHAR) {
+                    for (int r = 0; r < groupCount; r++) {
+                        if (nulls != null && nulls[r]) {
+                            buf.setNull(g, baseRow + r);
+                            buf.strOffsets[g][baseRow + r] = buf.strBytesUsed[g];
+                            buf.strLengths[g][baseRow + r] = 0;
+                        } else {
+                            buf.appendStringRaw(g, baseRow + r, strBytes[g], strOffsets[g][r], strLengths[g][r]);
+                        }
+                    }
+                } else if (nulls != null) {
+                    for (int r = 0; r < groupCount; r++) {
+                        if (nulls[r]) buf.setNull(g, baseRow + r);
+                    }
+                }
+            }
+            for (int a = 0; a < aCount; a++) {
+                int outCol = gCount + a;
+                BoundExpr.AggSpec.AggFunc fn = aggs.get(a).func();
+                if (fn == BoundExpr.AggSpec.AggFunc.COUNT_STAR || fn == BoundExpr.AggSpec.AggFunc.COUNT) continue;
+                for (int r = 0; r < groupCount; r++) {
+                    if (countStates[a][r] == 0) {
+                        buf.setNull(outCol, baseRow + r);
+                        if (aggStrValues[a] != null) {
+                            buf.strOffsets[outCol][baseRow + r] = buf.strBytesUsed[outCol];
+                            buf.strLengths[outCol][baseRow + r] = 0;
+                        }
+                    } else if (aggStrValues[a] != null) {
+                        byte[] s = aggStrValues[a][r];
+                        buf.appendStringRaw(outCol, baseRow + r, s, 0, s.length);
                     }
                 }
             }

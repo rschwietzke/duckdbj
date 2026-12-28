@@ -1,0 +1,109 @@
+# origin: duckdb/test/sql/aggregate/aggregates/ (test_avg.test, test_count.test, test_sum.test, test_minmax.test)
+# description: Core aggregate semantics on empty tables, all-NULLs, mixed NULLs, constants, HAVING, and all types
+# group: [aggregate]
+
+statement ok
+CREATE TABLE empty_t(i INTEGER, d DOUBLE, b BIGINT, s VARCHAR, flag BOOLEAN);
+
+# scalar aggregate over empty table returns 1 row
+query IIIRRRRR
+SELECT COUNT(*), COUNT(i), COUNT(1), COUNT(NULL), SUM(i), SUM(d), AVG(i), MIN(i) FROM empty_t;
+----
+0	0	0	0	NULL	NULL	NULL	NULL
+
+query TT
+SELECT MIN(s), MAX(s) FROM empty_t;
+----
+NULL	NULL
+
+query TT
+SELECT MIN(flag), MAX(flag) FROM empty_t;
+----
+NULL	NULL
+
+# keyed aggregate over empty table returns 0 rows
+query II
+SELECT i, COUNT(*) FROM empty_t GROUP BY i;
+----
+
+# table with all NULL values
+statement ok
+CREATE TABLE all_nulls(i INTEGER, d DOUBLE, b BIGINT, s VARCHAR, flag BOOLEAN);
+
+statement ok
+INSERT INTO all_nulls VALUES (NULL, NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, NULL);
+
+query IIIIRRRR
+SELECT COUNT(*), COUNT(i), COUNT(1), COUNT(NULL), SUM(i), SUM(d), AVG(i), AVG(d) FROM all_nulls;
+----
+3	0	3	0	NULL	NULL	NULL	NULL
+
+query IITT
+SELECT MIN(i), MAX(i), MIN(s), MAX(s) FROM all_nulls;
+----
+NULL	NULL	NULL	NULL
+
+query TT
+SELECT MIN(flag), MAX(flag) FROM all_nulls;
+----
+NULL	NULL
+
+# mixed NULL and non-NULL values across all types
+statement ok
+CREATE TABLE mixed(k INTEGER, i INTEGER, d DOUBLE, b BIGINT, s VARCHAR, flag BOOLEAN);
+
+statement ok
+INSERT INTO mixed VALUES
+    (1, 10, 1.5, 100, 'banana', true),
+    (1, NULL, NULL, NULL, NULL, NULL),
+    (1, 20, 4.5, 300, 'apple', false),
+    (2, NULL, NULL, NULL, NULL, NULL),
+    (2, NULL, NULL, NULL, NULL, NULL),
+    (3, -5, -2.5, -50, '', false),
+    (3, 15, 2.5, 50, 'cherry', true),
+    (NULL, 7, 3.0, 70, 'alpha', true),
+    (NULL, NULL, 9.0, NULL, 'zebra', false);
+
+query IIIIRRRRTT
+SELECT COUNT(*), COUNT(i), COUNT(d), COUNT(s), SUM(i), SUM(d), AVG(i), AVG(d), MIN(s), MAX(s) FROM mixed;
+----
+9	5	6	6	47.000000	18.000000	9.400000	3.000000	(empty)	zebra
+
+query TTTT
+SELECT MIN(flag), MAX(flag), MIN(s), MAX(s) FROM mixed WHERE k = 1;
+----
+false	true	apple	banana
+
+query IRRRIII
+SELECT k, COUNT(*), COUNT(i), SUM(i), AVG(i), MIN(i), MAX(i) FROM mixed GROUP BY k ORDER BY k NULLS FIRST;
+----
+NULL	2	1	7.000000	7.000000	7	7
+1	3	2	30.000000	15.000000	10	20
+2	2	0	NULL	NULL	NULL	NULL
+3	2	2	10.000000	5.000000	-5	15
+
+# HAVING with NULL sums, BETWEEN, IS NOT NULL
+query IR
+SELECT k, SUM(i) FROM mixed GROUP BY k HAVING SUM(i) IS NOT NULL AND SUM(i) BETWEEN 5 AND 30 ORDER BY k NULLS FIRST;
+----
+NULL	7.000000
+1	30.000000
+3	10.000000
+
+# constant aggregates in grouped query
+query IIIII
+SELECT k, COUNT(1), COUNT(NULL), SUM(5), SUM(NULL) FROM mixed GROUP BY k ORDER BY k NULLS FIRST;
+----
+NULL	2	0	10	NULL
+1	3	0	15	NULL
+2	2	0	10	NULL
+3	2	0	10	NULL
+
+# arithmetic over aggregates and CASE over aggregates
+query IRT
+SELECT k, SUM(i) + 10, CASE WHEN COUNT(i) = 0 THEN 'none' ELSE 'some' END FROM mixed GROUP BY k ORDER BY k NULLS FIRST;
+----
+NULL	17.000000	some
+1	40.000000	some
+2	NULL	none
+3	20.000000	some

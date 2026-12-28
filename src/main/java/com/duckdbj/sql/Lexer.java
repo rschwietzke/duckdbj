@@ -8,6 +8,7 @@ import java.util.Map;
 public final class Lexer {
     private static final Map<String, Token.Kind> KEYWORDS = Map.ofEntries(
             Map.entry("SELECT", Token.Kind.SELECT),
+            Map.entry("DISTINCT", Token.Kind.DISTINCT),
             Map.entry("FROM", Token.Kind.FROM),
             Map.entry("WHERE", Token.Kind.WHERE),
             Map.entry("GROUP", Token.Kind.GROUP),
@@ -16,7 +17,11 @@ public final class Lexer {
             Map.entry("ORDER", Token.Kind.ORDER),
             Map.entry("ASC", Token.Kind.ASC),
             Map.entry("DESC", Token.Kind.DESC),
+            Map.entry("NULLS", Token.Kind.NULLS),
+            Map.entry("FIRST", Token.Kind.FIRST),
+            Map.entry("LAST", Token.Kind.LAST),
             Map.entry("LIMIT", Token.Kind.LIMIT),
+            Map.entry("OFFSET", Token.Kind.OFFSET),
             Map.entry("AS", Token.Kind.AS),
             Map.entry("AND", Token.Kind.AND),
             Map.entry("OR", Token.Kind.OR),
@@ -41,6 +46,7 @@ public final class Lexer {
             Map.entry("YEARS", Token.Kind.YEAR),
             Map.entry("EXTRACT", Token.Kind.EXTRACT),
             Map.entry("CAST", Token.Kind.CAST),
+            Map.entry("COALESCE", Token.Kind.COALESCE),
             Map.entry("CASE", Token.Kind.CASE),
             Map.entry("WHEN", Token.Kind.WHEN),
             Map.entry("THEN", Token.Kind.THEN),
@@ -51,6 +57,9 @@ public final class Lexer {
             Map.entry("DROP", Token.Kind.DROP),
             Map.entry("IF", Token.Kind.IF),
             Map.entry("EXISTS", Token.Kind.EXISTS),
+            Map.entry("INSERT", Token.Kind.INSERT),
+            Map.entry("INTO", Token.Kind.INTO),
+            Map.entry("VALUES", Token.Kind.VALUES),
             Map.entry("EXPLAIN", Token.Kind.EXPLAIN)
     );
 

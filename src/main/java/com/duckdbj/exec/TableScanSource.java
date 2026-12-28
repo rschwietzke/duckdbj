@@ -248,17 +248,25 @@ public final class TableScanSource implements PhysicalSource {
             }
             return 0;
         }
-        if (expr instanceof BoundExpr.Binary b && b.left() instanceof BoundExpr.ColRef cr
-                && b.right() instanceof BoundExpr.Const c && !c.isNull()) {
+        if (expr instanceof BoundExpr.Binary b) {
             int cmp = ExprEvaluator.cmpOpCode(b.op());
             if (cmp < 0) return 0;
-            ZoneMap zm = rg.zoneMaps[projectedCols[cr.index()]];
-            if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
-                if (zm.canSkipIntCmp(c.asInt(), cmp)) return -1;
-                if (zm.allMatchIntCmp(c.asInt(), cmp)) return 1;
-            } else if (cr.type() == DataType.DOUBLE) {
-                if (zm.canSkipDoubleCmp(c.asDouble(), cmp)) return -1;
-                if (zm.allMatchDoubleCmp(c.asDouble(), cmp)) return 1;
+            BoundExpr.ColRef cr = null;
+            BoundExpr.Const c = null;
+            if (b.left() instanceof BoundExpr.ColRef lcr && b.right() instanceof BoundExpr.Const rc && !rc.isNull()) {
+                cr = lcr; c = rc;
+            } else if (b.left() instanceof BoundExpr.Const lc && !lc.isNull() && b.right() instanceof BoundExpr.ColRef rcr) {
+                cr = rcr; c = lc; cmp = ExprEvaluator.flipCmpOp(cmp);
+            }
+            if (cr != null) {
+                ZoneMap zm = rg.zoneMaps[projectedCols[cr.index()]];
+                if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
+                    if (zm.canSkipIntCmp(c.asInt(), cmp)) return -1;
+                    if (zm.allMatchIntCmp(c.asInt(), cmp)) return 1;
+                } else if (cr.type() == DataType.DOUBLE) {
+                    if (zm.canSkipDoubleCmp(c.asDouble(), cmp)) return -1;
+                    if (zm.allMatchDoubleCmp(c.asDouble(), cmp)) return 1;
+                }
             }
         }
         return 0;

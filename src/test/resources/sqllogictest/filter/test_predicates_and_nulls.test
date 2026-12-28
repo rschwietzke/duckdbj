@@ -1,0 +1,182 @@
+# origin: duckdb/test/sql/filter/ (test_like_null.test, test_or_pushdown.test, test_transitive_filters.test)
+# description: Test 3-valued logic (AND/OR/NOT), BETWEEN, IN/NOT IN, LIKE/NOT LIKE, IS [NOT] NULL, and transitive filters
+# group: [filter]
+
+statement ok
+CREATE TABLE tvl(id INTEGER, a BOOLEAN, b BOOLEAN, x INTEGER, s VARCHAR);
+
+statement ok
+INSERT INTO tvl VALUES
+    (1, true,  true,  10, 'apple'),
+    (2, true,  false, 20, 'apricot'),
+    (3, true,  NULL,  30, 'banana'),
+    (4, false, false, 40, ''),
+    (5, false, NULL,  NULL, NULL),
+    (6, NULL,  NULL,  50, 'cherry'),
+    (7, NULL,  false, 15, 'date');
+
+# 3-valued AND in WHERE
+query I
+SELECT id FROM tvl WHERE a AND b ORDER BY id;
+----
+1
+
+# 3-valued OR in WHERE (true OR NULL = true!)
+query I
+SELECT id FROM tvl WHERE a OR b ORDER BY id;
+----
+1
+2
+3
+
+# 3-valued NOT (NOT NULL = NULL, filtered out; NOT (false OR NULL) = NULL!)
+query I
+SELECT id FROM tvl WHERE NOT (a OR b) ORDER BY id;
+----
+4
+
+# 3-valued NOT (false AND NULL) = NOT false = true!
+query I
+SELECT id FROM tvl WHERE NOT (a AND b) ORDER BY id;
+----
+2
+4
+5
+7
+
+# 3-valued projection truth table
+query ITTTT
+SELECT id, a AND b, a OR b, NOT a, NOT (a AND b) FROM tvl ORDER BY id;
+----
+1	true	true	false	false
+2	false	true	false	true
+3	NULL	true	false	NULL
+4	false	false	true	true
+5	false	NULL	true	true
+6	NULL	NULL	NULL	NULL
+7	false	NULL	NULL	true
+
+# IS NULL / IS NOT NULL
+query I
+SELECT id FROM tvl WHERE x IS NULL ORDER BY id;
+----
+5
+
+query I
+SELECT id FROM tvl WHERE x IS NOT NULL AND x >= 30 ORDER BY id;
+----
+3
+4
+6
+
+# BETWEEN and NOT BETWEEN with NULLs
+query I
+SELECT id FROM tvl WHERE x BETWEEN 15 AND 30 ORDER BY id;
+----
+2
+3
+7
+
+query I
+SELECT id FROM tvl WHERE x NOT BETWEEN 15 AND 30 ORDER BY id;
+----
+1
+4
+6
+
+# IN / NOT IN with and without NULL in list
+query I
+SELECT id FROM tvl WHERE x IN (10, 30, 999) ORDER BY id;
+----
+1
+3
+
+query I
+SELECT id FROM tvl WHERE x IN (10, NULL, 30) ORDER BY id;
+----
+1
+3
+
+# NOT IN with NULL in list MUST return 0 rows!
+query I
+SELECT id FROM tvl WHERE x NOT IN (10, NULL, 30) ORDER BY id;
+----
+
+# NOT IN without NULL skips NULL rows
+query I
+SELECT id FROM tvl WHERE x NOT IN (10, 20, 30) ORDER BY id;
+----
+4
+6
+7
+
+# LIKE / NOT LIKE with NULL values (adapted from test_like_null.test; skipped ILIKE/BLOB)
+query I
+SELECT id FROM tvl WHERE s LIKE 'ap%' ORDER BY id;
+----
+1
+2
+
+query I
+SELECT id FROM tvl WHERE s NOT LIKE 'ap%' ORDER BY id;
+----
+3
+4
+6
+7
+
+query I
+SELECT COUNT(*) FROM tvl WHERE s LIKE '';
+----
+1
+
+# skipped: non-literal LIKE pattern expressions (CASE) not yet supported in DuckDBJ parser
+# SELECT COUNT(*) FROM tvl WHERE s LIKE (CASE WHEN false THEN s ELSE NULL END);
+# SELECT COUNT(*) FROM tvl WHERE s LIKE (CASE WHEN true THEN 'cherry' ELSE 'other' END);
+
+# OR pushdown and flipped comparisons (adapted from test_or_pushdown.test)
+query I
+SELECT id FROM tvl WHERE x < 12 OR 45 < x ORDER BY id;
+----
+1
+6
+
+query I
+SELECT id FROM tvl WHERE 10 >= x OR 50 <= x ORDER BY id;
+----
+1
+6
+
+# Transitive filter checks (adapted from test_transitive_filters.test)
+statement ok
+CREATE TABLE vals1(i INTEGER, j INTEGER);
+
+statement ok
+INSERT INTO vals1 VALUES
+    (0, 0), (5, 5), (9, 9), (10, 10),
+    (0, 1), (5, 6), (9, 10), (10, 11),
+    (0, -1), (5, 4), (9, 8), (10, 9);
+
+query II
+SELECT * FROM vals1 WHERE i = 5 AND j >= i ORDER BY j;
+----
+5	5
+5	6
+
+query II
+SELECT * FROM vals1 WHERE i > 9 AND j >= i ORDER BY j;
+----
+10	10
+10	11
+
+query II
+SELECT * FROM vals1 WHERE i <= 0 AND j <= i ORDER BY j;
+----
+0	-1
+0	0
+
+query II
+SELECT * FROM vals1 WHERE i = 5 AND j <= i ORDER BY j;
+----
+5	4
+5	5

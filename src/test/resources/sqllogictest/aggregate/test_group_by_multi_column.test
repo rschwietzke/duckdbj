@@ -1,0 +1,45 @@
+# origin: duckdb/test/sql/aggregate/group/test_group_by_multi_column.test
+# description: Group by multiple columns
+# group: [aggregate]
+
+statement ok
+CREATE TABLE integers(i INTEGER, j INTEGER, k INTEGER);
+
+statement ok
+INSERT INTO integers VALUES (1, 1, 2), (1, 2, 2), (1, 1, 2), (2, 1, 2), (1, 2, 4), (1, 2, NULL);
+
+query IIRII
+SELECT i, j, SUM(k), COUNT(*), COUNT(k) FROM integers GROUP BY i, j ORDER BY 1, 2
+----
+1	1	4.000000	2	2
+1	2	6.000000	3	2
+2	1	2.000000	1	1
+
+# Additional multi-column NULL key grouping checks
+statement ok
+INSERT INTO integers VALUES (NULL, 1, 5), (NULL, 1, 7), (1, NULL, 9), (NULL, NULL, 11), (NULL, NULL, NULL);
+
+query IIRII
+SELECT i, j, SUM(k), COUNT(*), COUNT(k) FROM integers GROUP BY i, j ORDER BY 1 NULLS FIRST, 2 NULLS FIRST
+----
+NULL	NULL	11.000000	2	1
+NULL	1	12.000000	2	2
+1	NULL	9.000000	1	1
+1	1	4.000000	2	2
+1	2	6.000000	3	2
+2	1	2.000000	1	1
+
+# 3-column group by with NULLs
+query IIII
+SELECT i, j, k, COUNT(*) FROM integers GROUP BY i, j, k ORDER BY 1 NULLS FIRST, 2 NULLS FIRST, 3 NULLS FIRST
+----
+NULL	NULL	NULL	1
+NULL	NULL	11	1
+NULL	1	5	1
+NULL	1	7	1
+1	NULL	9	1
+1	1	2	2
+1	2	NULL	1
+1	2	2	1
+1	2	4	1
+2	1	2	1

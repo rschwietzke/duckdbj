@@ -17,13 +17,14 @@ import java.util.Arrays;
 
 /**
  * Vectorized expression and predicate evaluator operating on 2048-row DataChunks.
- * Includes:
- *  - Dense SIMD filter fast paths (keeps sel=null when 100% of rows match!)
- *  - SelectionVector-aware tight primitive filter loops (zero AST recursion!)
- *  - Vectorized DOUBLE arithmetic tree evaluation using thread-local scratch arrays
- *  - Dictionary-code string equality and zero-allocation UTF-8 LIKE matching
+ * Implements full SQL 3-valued logic (TRUE=1, FALSE=0, UNKNOWN=-1) and NULL propagation
+ * while keeping zero-overhead SIMD/dense fast paths whenever allValid is true.
  */
 public final class ExprEvaluator {
+    private static final byte FALSE = 0;
+    private static final byte TRUE = 1;
+    private static final byte UNKNOWN = -1;
+
     private static final ThreadLocal<double[][]> DOUBLE_SCRATCH = ThreadLocal.withInitial(() -> {
         double[][] pool = new double[8][];
         for (int i = 0; i < pool.length; i++) pool[i] = new double[VectorConstants.STANDARD_VECTOR_SIZE];
@@ -41,6 +42,16 @@ public final class ExprEvaluator {
             case ">" -> 4;
             case ">=" -> 5;
             default -> -1;
+        };
+    }
+
+    public static int flipCmpOp(int cmp) {
+        return switch (cmp) {
+            case 2 -> 4; // < -> >
+            case 3 -> 5; // <= -> >=
+            case 4 -> 2; // > -> <
+            case 5 -> 3; // >= -> <=
+            default -> cmp; // =, <> symmetric
         };
     }
 
@@ -63,7 +74,8 @@ public final class ExprEvaluator {
             int n = -1;
             if (pred instanceof BoundExpr.Between bt && !bt.negated()
                     && bt.expr() instanceof BoundExpr.ColRef cr
-                    && bt.low() instanceof BoundExpr.Const lo && bt.high() instanceof BoundExpr.Const hi) {
+                    && bt.low() instanceof BoundExpr.Const lo && !lo.isNull()
+                    && bt.high() instanceof BoundExpr.Const hi && !hi.isNull()) {
                 ColumnVector v = chunk.vectors[cr.index()];
                 if (v.validity.allValid) {
                     if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
@@ -76,7 +88,14 @@ public final class ExprEvaluator {
                 }
             } else if (pred instanceof BoundExpr.Binary b) {
                 int cmp = cmpOpCode(b.op());
-                if (cmp >= 0 && b.left() instanceof BoundExpr.ColRef cr && b.right() instanceof BoundExpr.Const c && !c.isNull()) {
+                BoundExpr.ColRef cr = null;
+                BoundExpr.Const c = null;
+                if (cmp >= 0 && b.left() instanceof BoundExpr.ColRef lcr && b.right() instanceof BoundExpr.Const rc && !rc.isNull()) {
+                    cr = lcr; c = rc;
+                } else if (cmp >= 0 && b.left() instanceof BoundExpr.Const lc && !lc.isNull() && b.right() instanceof BoundExpr.ColRef rcr) {
+                    cr = rcr; c = lc; cmp = flipCmpOp(cmp);
+                }
+                if (cr != null) {
                     ColumnVector v = chunk.vectors[cr.index()];
                     if (v.validity.allValid) {
                         if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
@@ -110,7 +129,7 @@ public final class ExprEvaluator {
                 return n;
             }
         } else {
-            // SelectionVector-aware tight primitive filter loops (zero AST dispatch!)
+            // SelectionVector-aware tight primitive filter loops
             int[] inIdx = chunk.sel.indices;
             int cnt = chunk.sel.size;
             int[] outIdx = scratch.indices;
@@ -118,7 +137,8 @@ public final class ExprEvaluator {
 
             if (pred instanceof BoundExpr.Between bt && !bt.negated()
                     && bt.expr() instanceof BoundExpr.ColRef cr
-                    && bt.low() instanceof BoundExpr.Const lo && bt.high() instanceof BoundExpr.Const hi) {
+                    && bt.low() instanceof BoundExpr.Const lo && !lo.isNull()
+                    && bt.high() instanceof BoundExpr.Const hi && !hi.isNull()) {
                 ColumnVector v = chunk.vectors[cr.index()];
                 if (v.validity.allValid) {
                     out = 0;
@@ -144,7 +164,14 @@ public final class ExprEvaluator {
                 }
             } else if (pred instanceof BoundExpr.Binary b) {
                 int cmp = cmpOpCode(b.op());
-                if (cmp >= 0 && b.left() instanceof BoundExpr.ColRef cr && b.right() instanceof BoundExpr.Const c && !c.isNull()) {
+                BoundExpr.ColRef cr = null;
+                BoundExpr.Const c = null;
+                if (cmp >= 0 && b.left() instanceof BoundExpr.ColRef lcr && b.right() instanceof BoundExpr.Const rc && !rc.isNull()) {
+                    cr = lcr; c = rc;
+                } else if (cmp >= 0 && b.left() instanceof BoundExpr.Const lc && !lc.isNull() && b.right() instanceof BoundExpr.ColRef rcr) {
+                    cr = rcr; c = lc; cmp = flipCmpOp(cmp);
+                }
+                if (cr != null) {
                     ColumnVector v = chunk.vectors[cr.index()];
                     if (v.validity.allValid) {
                         if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
@@ -164,7 +191,7 @@ public final class ExprEvaluator {
             }
         }
 
-        // General path
+        // General 3-valued logic path
         int[] outIdx = scratch.indices;
         int out = 0;
         if (chunk.sel == null) {
@@ -273,86 +300,162 @@ public final class ExprEvaluator {
         return out;
     }
 
+    // =========================================================================
+    // SQL 3-Valued Logic (TRUE = 1, FALSE = 0, UNKNOWN = -1)
+    // =========================================================================
+
     public static boolean evalPredicateRow(BoundExpr expr, DataChunk chunk, int row) {
+        return evalTriStateRow(expr, chunk, row) == TRUE;
+    }
+
+    public static byte evalTriStateRow(BoundExpr expr, DataChunk chunk, int row) {
         return switch (expr) {
-            case BoundExpr.Const c -> !c.isNull() && c.asBool();
+            case BoundExpr.Const c -> c.isNull() ? UNKNOWN : (c.asBool() ? TRUE : FALSE);
             case BoundExpr.Unary u -> {
-                if (u.op().equals("NOT")) yield !evalPredicateRow(u.operand(), chunk, row);
+                if (u.op().equals("NOT")) {
+                    byte v = evalTriStateRow(u.operand(), chunk, row);
+                    yield v == UNKNOWN ? UNKNOWN : (v == TRUE ? FALSE : TRUE);
+                }
                 throw new UnsupportedOperationException("Unary predicate op: " + u.op());
             }
             case BoundExpr.Binary b -> {
                 String op = b.op();
-                if (op.equals("AND")) yield evalPredicateRow(b.left(), chunk, row) && evalPredicateRow(b.right(), chunk, row);
-                if (op.equals("OR")) yield evalPredicateRow(b.left(), chunk, row) || evalPredicateRow(b.right(), chunk, row);
+                if (op.equals("AND")) {
+                    byte l = evalTriStateRow(b.left(), chunk, row);
+                    if (l == FALSE) yield FALSE;
+                    byte r = evalTriStateRow(b.right(), chunk, row);
+                    if (r == FALSE) yield FALSE;
+                    yield (l == TRUE && r == TRUE) ? TRUE : UNKNOWN;
+                }
+                if (op.equals("OR")) {
+                    byte l = evalTriStateRow(b.left(), chunk, row);
+                    if (l == TRUE) yield TRUE;
+                    byte r = evalTriStateRow(b.right(), chunk, row);
+                    if (r == TRUE) yield TRUE;
+                    yield (l == FALSE && r == FALSE) ? FALSE : UNKNOWN;
+                }
                 int cmp = cmpOpCode(op);
-                if (cmp >= 0) yield evalCmpRow(b.left(), b.right(), cmp, chunk, row);
+                if (cmp >= 0) yield evalCmpTri(b.left(), b.right(), cmp, chunk, row);
                 throw new UnsupportedOperationException("Binary predicate op: " + op);
             }
             case BoundExpr.Between bt -> {
-                boolean ok;
-                DataType t = bt.expr().type();
-                if (t == DataType.INTEGER || t == DataType.DATE) {
-                    int v = evalIntRow(bt.expr(), chunk, row);
-                    ok = v >= evalIntRow(bt.low(), chunk, row) && v <= evalIntRow(bt.high(), chunk, row);
-                } else if (t == DataType.BIGINT) {
-                    long v = evalLongRow(bt.expr(), chunk, row);
-                    ok = v >= evalLongRow(bt.low(), chunk, row) && v <= evalLongRow(bt.high(), chunk, row);
-                } else {
-                    double v = evalDoubleRow(bt.expr(), chunk, row);
-                    ok = v >= evalDoubleRow(bt.low(), chunk, row) && v <= evalDoubleRow(bt.high(), chunk, row);
+                if (isNullRow(bt.expr(), chunk, row)) yield UNKNOWN;
+                byte ge = evalCmpTri(bt.expr(), bt.low(), 5, chunk, row); // expr >= low
+                byte le = evalCmpTri(bt.expr(), bt.high(), 3, chunk, row); // expr <= high
+                byte ok;
+                if (ge == FALSE || le == FALSE) ok = FALSE;
+                else if (ge == TRUE && le == TRUE) ok = TRUE;
+                else ok = UNKNOWN;
+                if (bt.negated()) {
+                    yield ok == UNKNOWN ? UNKNOWN : (ok == TRUE ? FALSE : TRUE);
                 }
-                yield bt.negated() != ok;
+                yield ok;
             }
             case BoundExpr.Like lk -> {
+                if (isNullRow(lk.expr(), chunk, row)) yield UNKNOWN;
                 if (lk.expr() instanceof BoundExpr.ColRef cr) {
                     StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
-                    yield sv.validity.isValid(row) && evalLike(sv, row, lk);
+                    yield evalLike(sv, row, lk) ? TRUE : FALSE;
                 }
-                throw new UnsupportedOperationException("LIKE on non-column expression");
+                if (lk.expr() instanceof BoundExpr.Const c) {
+                    byte[] b = c.stringBytes();
+                    boolean m = matchLikeBytes(b, 0, b.length, lk.needle(), lk.kind());
+                    yield (lk.negated() != m) ? TRUE : FALSE;
+                }
+                throw new UnsupportedOperationException("LIKE on expression: " + lk.expr());
             }
             case BoundExpr.InList in -> {
+                if (isNullRow(in.expr(), chunk, row)) yield UNKNOWN;
+                boolean sawUnknown = false;
                 boolean found = false;
                 for (BoundExpr v : in.values()) {
-                    if (evalCmpRow(in.expr(), v, 0, chunk, row)) { found = true; break; }
+                    byte cmp = evalCmpTri(in.expr(), v, 0, chunk, row);
+                    if (cmp == TRUE) { found = true; break; }
+                    if (cmp == UNKNOWN) sawUnknown = true;
                 }
-                yield in.negated() != found;
+                byte res = found ? TRUE : (sawUnknown ? UNKNOWN : FALSE);
+                if (in.negated()) {
+                    yield res == UNKNOWN ? UNKNOWN : (res == TRUE ? FALSE : TRUE);
+                }
+                yield res;
             }
-            case BoundExpr.IsNull isn -> isn.negated() != isNullRow(isn.expr(), chunk, row);
+            case BoundExpr.IsNull isn -> {
+                boolean isNull = isNullRow(isn.expr(), chunk, row);
+                yield (isn.negated() != isNull) ? TRUE : FALSE;
+            }
             case BoundExpr.ColRef cr -> {
                 BooleanColumnVector bv = (BooleanColumnVector) chunk.vectors[cr.index()];
-                yield bv.validity.isValid(row) && bv.data[row] != 0;
+                if (!bv.validity.isValid(row)) yield UNKNOWN;
+                yield bv.data[row] != 0 ? TRUE : FALSE;
+            }
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) yield evalTriStateRow(a, chunk, row);
+                }
+                yield UNKNOWN;
+            }
+            case BoundExpr.Case cs -> {
+                for (BoundExpr.CaseBranch br : cs.branches()) {
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) {
+                        yield evalTriStateRow(br.result(), chunk, row);
+                    }
+                }
+                yield cs.elseExpr() != null ? evalTriStateRow(cs.elseExpr(), chunk, row) : UNKNOWN;
             }
             default -> throw new UnsupportedOperationException("Unsupported predicate: " + expr);
         };
     }
 
-    private static boolean isNullRow(BoundExpr expr, DataChunk chunk, int row) {
-        if (expr instanceof BoundExpr.ColRef cr) return !chunk.vectors[cr.index()].validity.isValid(row);
-        if (expr instanceof BoundExpr.Const c) return c.isNull();
-        return false;
+    public static boolean isNullRow(BoundExpr expr, DataChunk chunk, int row) {
+        return switch (expr) {
+            case BoundExpr.Const c -> c.isNull();
+            case BoundExpr.ColRef cr -> !chunk.vectors[cr.index()].validity.isValid(row);
+            case BoundExpr.AggRef ar -> !chunk.vectors[ar.aggIndex()].validity.isValid(row);
+            case BoundExpr.Unary u -> {
+                if (u.op().equals("NOT")) yield evalTriStateRow(u, chunk, row) == UNKNOWN;
+                yield isNullRow(u.operand(), chunk, row);
+            }
+            case BoundExpr.Binary b -> {
+                String op = b.op();
+                if (op.equals("AND") || op.equals("OR") || cmpOpCode(op) >= 0) {
+                    yield evalTriStateRow(b, chunk, row) == UNKNOWN;
+                }
+                yield isNullRow(b.left(), chunk, row) || isNullRow(b.right(), chunk, row);
+            }
+            case BoundExpr.Between bt -> evalTriStateRow(bt, chunk, row) == UNKNOWN;
+            case BoundExpr.Like lk -> evalTriStateRow(lk, chunk, row) == UNKNOWN;
+            case BoundExpr.InList in -> evalTriStateRow(in, chunk, row) == UNKNOWN;
+            case BoundExpr.IsNull isn -> false;
+            case BoundExpr.Extract ex -> isNullRow(ex.expr(), chunk, row);
+            case BoundExpr.Cast ce -> isNullRow(ce.expr(), chunk, row);
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) yield false;
+                }
+                yield true;
+            }
+            case BoundExpr.Case cs -> {
+                for (BoundExpr.CaseBranch br : cs.branches()) {
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) {
+                        yield isNullRow(br.result(), chunk, row);
+                    }
+                }
+                yield cs.elseExpr() == null || isNullRow(cs.elseExpr(), chunk, row);
+            }
+        };
     }
 
-    private static boolean evalCmpRow(BoundExpr left, BoundExpr right, int cmp, DataChunk chunk, int row) {
-        if (isNullRow(left, chunk, row) || isNullRow(right, chunk, row)) return false;
+    private static byte evalCmpTri(BoundExpr left, BoundExpr right, int cmp, DataChunk chunk, int row) {
+        if (isNullRow(left, chunk, row) || isNullRow(right, chunk, row)) return UNKNOWN;
         DataType lt = left.type();
         DataType rt = right.type();
         if (lt == DataType.VARCHAR || rt == DataType.VARCHAR) {
-            byte[] lb, rb;
-            int lo, ll, ro, rl;
-            if (left instanceof BoundExpr.ColRef cr) {
-                StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
-                lb = sv.getBytesRef(row); lo = sv.getOffset(row); ll = sv.getLength(row);
-            } else {
-                lb = ((BoundExpr.Const) left).stringBytes(); lo = 0; ll = lb.length;
-            }
-            if (right instanceof BoundExpr.ColRef cr) {
-                StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
-                rb = sv.getBytesRef(row); ro = sv.getOffset(row); rl = sv.getLength(row);
-            } else {
-                rb = ((BoundExpr.Const) right).stringBytes(); ro = 0; rl = rb.length;
-            }
-            int c = StringColumnVector.compareBytes(lb, lo, ll, rb, ro, rl);
-            return switch (cmp) {
+            byte[][] refL = new byte[1][]; int[] ol = new int[2];
+            byte[][] refR = new byte[1][]; int[] or = new int[2];
+            evalStringRef(left, chunk, row, refL, ol);
+            evalStringRef(right, chunk, row, refR, or);
+            int c = StringColumnVector.compareBytes(refL[0], ol[0], ol[1], refR[0], or[0], or[1]);
+            boolean res = switch (cmp) {
                 case 0 -> c == 0;
                 case 1 -> c != 0;
                 case 2 -> c < 0;
@@ -361,14 +464,21 @@ public final class ExprEvaluator {
                 case 5 -> c >= 0;
                 default -> false;
             };
+            return res ? TRUE : FALSE;
+        }
+        if (lt == DataType.BOOLEAN && rt == DataType.BOOLEAN) {
+            byte a = evalTriStateRow(left, chunk, row);
+            byte b = evalTriStateRow(right, chunk, row);
+            if (a == UNKNOWN || b == UNKNOWN) return UNKNOWN;
+            return SimdKernels.evalCmpInt(a, b, cmp) ? TRUE : FALSE;
         }
         if (lt == DataType.DOUBLE || rt == DataType.DOUBLE) {
-            return SimdKernels.evalCmpDouble(evalDoubleRow(left, chunk, row), evalDoubleRow(right, chunk, row), cmp);
+            return SimdKernels.evalCmpDouble(evalDoubleRow(left, chunk, row), evalDoubleRow(right, chunk, row), cmp) ? TRUE : FALSE;
         }
         if (lt == DataType.BIGINT || rt == DataType.BIGINT) {
             long a = evalLongRow(left, chunk, row);
             long b = evalLongRow(right, chunk, row);
-            return switch (cmp) {
+            boolean res = switch (cmp) {
                 case 0 -> a == b;
                 case 1 -> a != b;
                 case 2 -> a < b;
@@ -377,23 +487,24 @@ public final class ExprEvaluator {
                 case 5 -> a >= b;
                 default -> false;
             };
+            return res ? TRUE : FALSE;
         }
-        return SimdKernels.evalCmpInt(evalIntRow(left, chunk, row), evalIntRow(right, chunk, row), cmp);
+        return SimdKernels.evalCmpInt(evalIntRow(left, chunk, row), evalIntRow(right, chunk, row), cmp) ? TRUE : FALSE;
     }
 
     private static boolean evalLike(StringColumnVector sv, int row, BoundExpr.Like lk) {
-        byte[] b = sv.getBytesRef(row);
-        int off = sv.getOffset(row);
-        int len = sv.getLength(row);
-        byte[] needle = lk.needle();
-        boolean matched = switch (lk.kind()) {
+        boolean matched = matchLikeBytes(sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row), lk.needle(), lk.kind());
+        return lk.negated() != matched;
+    }
+
+    private static boolean matchLikeBytes(byte[] b, int off, int len, byte[] needle, BoundExpr.Like.LikeKind kind) {
+        return switch (kind) {
             case CONTAINS -> StringColumnVector.containsBytes(b, off, len, needle);
             case EXACT -> len == needle.length && Arrays.equals(b, off, off + len, needle, 0, needle.length);
             case PREFIX -> len >= needle.length && Arrays.equals(b, off, off + needle.length, needle, 0, needle.length);
             case SUFFIX -> len >= needle.length && Arrays.equals(b, off + len - needle.length, off + len, needle, 0, needle.length);
             case GENERAL -> matchGeneralLike(b, off, len, needle);
         };
-        return lk.negated() != matched;
     }
 
     private static boolean matchGeneralLike(byte[] text, int tOff, int tLen, byte[] pat) {
@@ -416,7 +527,7 @@ public final class ExprEvaluator {
     }
 
     // =========================================================================
-    // Vectorized dense expression evaluation
+    // Vectorized dense expression evaluation (with NULL propagation!)
     // =========================================================================
 
     public static void evalExpression(BoundExpr expr, DataChunk input, ColumnVector out, boolean simd) {
@@ -435,8 +546,8 @@ public final class ExprEvaluator {
             return;
         }
 
-        // Vectorized DOUBLE arithmetic fast path (handles Q1, Q3, Q5, Q6, Q9, M2 with zero AST recursion!)
-        if (out.type == DataType.DOUBLE && isVectorizableDoubleExpr(expr)) {
+        // Vectorized DOUBLE arithmetic fast path (only when all inputs are guaranteed non-null!)
+        if (out.type == DataType.DOUBLE && isVectorizableDoubleExpr(expr, input)) {
             double[] dst = ((DoubleColumnVector) out).data;
             int[] idx = sel != null ? sel.indices : null;
             if (evalDoubleVec(expr, input, idx, count, dst, 0, DOUBLE_SCRATCH.get(), simd)) {
@@ -444,56 +555,82 @@ public final class ExprEvaluator {
             }
         }
 
-        // Dense fast path for EXTRACT(YEAR FROM date_col)
+        // Dense fast path for EXTRACT(YEAR FROM date_col) when non-null
         if (expr instanceof BoundExpr.Extract ex && ex.field().equals("YEAR") && ex.expr() instanceof BoundExpr.ColRef cr) {
             IntColumnVector src = (IntColumnVector) input.vectors[cr.index()];
-            IntColumnVector dst = (IntColumnVector) out;
-            if (sel == null) {
-                for (int i = 0; i < count; i++) dst.data[i] = DateUtil.extractYear(src.data[i]);
-            } else {
-                int[] idx = sel.indices;
-                for (int i = 0; i < count; i++) dst.data[i] = DateUtil.extractYear(src.data[idx[i]]);
+            if (src.validity.allValid) {
+                IntColumnVector dst = (IntColumnVector) out;
+                if (sel == null) {
+                    for (int i = 0; i < count; i++) dst.data[i] = DateUtil.extractYear(src.data[i]);
+                } else {
+                    int[] idx = sel.indices;
+                    for (int i = 0; i < count; i++) dst.data[i] = DateUtil.extractYear(src.data[idx[i]]);
+                }
+                return;
             }
-            return;
         }
 
         int[] idx = sel != null ? sel.indices : null;
         switch (out.type) {
             case INTEGER, DATE -> {
                 int[] d = ((IntColumnVector) out).data;
-                for (int i = 0; i < count; i++) d[i] = evalIntRow(expr, input, idx != null ? idx[i] : i);
+                for (int i = 0; i < count; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    if (isNullRow(expr, input, r)) out.validity.setNull(i, out.capacity);
+                    else d[i] = evalIntRow(expr, input, r);
+                }
             }
             case BIGINT -> {
                 long[] d = ((LongColumnVector) out).data;
-                for (int i = 0; i < count; i++) d[i] = evalLongRow(expr, input, idx != null ? idx[i] : i);
+                for (int i = 0; i < count; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    if (isNullRow(expr, input, r)) out.validity.setNull(i, out.capacity);
+                    else d[i] = evalLongRow(expr, input, r);
+                }
             }
             case DOUBLE -> {
                 double[] d = ((DoubleColumnVector) out).data;
-                for (int i = 0; i < count; i++) d[i] = evalDoubleRow(expr, input, idx != null ? idx[i] : i);
+                for (int i = 0; i < count; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    if (isNullRow(expr, input, r)) out.validity.setNull(i, out.capacity);
+                    else d[i] = evalDoubleRow(expr, input, r);
+                }
             }
             case BOOLEAN -> {
                 byte[] d = ((BooleanColumnVector) out).data;
-                for (int i = 0; i < count; i++) d[i] = (byte) (evalPredicateRow(expr, input, idx != null ? idx[i] : i) ? 1 : 0);
+                for (int i = 0; i < count; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    byte tri = evalTriStateRow(expr, input, r);
+                    if (tri == UNKNOWN) out.validity.setNull(i, out.capacity);
+                    else d[i] = tri;
+                }
             }
             case VARCHAR -> {
                 StringColumnVector sv = (StringColumnVector) out;
-                if (expr instanceof BoundExpr.Const c) {
-                    byte[] b = c.stringBytes();
-                    for (int i = 0; i < count; i++) sv.setString(i, b, 0, b.length);
-                } else {
-                    throw new UnsupportedOperationException("Unsupported string expression: " + expr);
+                byte[][] ref = new byte[1][];
+                int[] offLen = new int[2];
+                for (int i = 0; i < count; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    if (isNullRow(expr, input, r)) {
+                        sv.validity.setNull(i, sv.capacity);
+                        sv.offsets[i] = sv.bytesUsed;
+                        sv.lengths[i] = 0;
+                    } else {
+                        evalStringRef(expr, input, r, ref, offLen);
+                        sv.setString(i, ref[0], offLen[0], offLen[1]);
+                    }
                 }
             }
         }
     }
 
-    private static boolean isVectorizableDoubleExpr(BoundExpr expr) {
+    private static boolean isVectorizableDoubleExpr(BoundExpr expr, DataChunk input) {
         return switch (expr) {
             case BoundExpr.Const c -> !c.isNull() && c.type().isNumeric();
-            case BoundExpr.ColRef cr -> cr.type().isNumeric();
-            case BoundExpr.AggRef ar -> ar.type().isNumeric();
+            case BoundExpr.ColRef cr -> cr.type().isNumeric() && input.vectors[cr.index()].validity.allValid;
+            case BoundExpr.AggRef ar -> ar.type().isNumeric() && input.vectors[ar.aggIndex()].validity.allValid;
             case BoundExpr.Binary b -> (b.op().equals("+") || b.op().equals("-") || b.op().equals("*") || b.op().equals("/"))
-                    && isVectorizableDoubleExpr(b.left()) && isVectorizableDoubleExpr(b.right());
+                    && isVectorizableDoubleExpr(b.left(), input) && isVectorizableDoubleExpr(b.right(), input);
             default -> false;
         };
     }
@@ -503,10 +640,8 @@ public final class ExprEvaluator {
         if (depth >= scratch.length || count > VectorConstants.STANDARD_VECTOR_SIZE) return false;
         if (expr instanceof BoundExpr.Binary b) {
             String op = b.op();
-            // Special fused fast path for colA * colB
             if (b.left() instanceof BoundExpr.ColRef lc && b.right() instanceof BoundExpr.ColRef rc
-                    && lc.type() == DataType.DOUBLE && rc.type() == DataType.DOUBLE
-                    && input.vectors[lc.index()].validity.allValid && input.vectors[rc.index()].validity.allValid) {
+                    && lc.type() == DataType.DOUBLE && rc.type() == DataType.DOUBLE) {
                 double[] a = ((DoubleColumnVector) input.vectors[lc.index()]).data;
                 double[] c = ((DoubleColumnVector) input.vectors[rc.index()]).data;
                 if (idx == null) {
@@ -526,9 +661,8 @@ public final class ExprEvaluator {
                 }
                 return true;
             }
-            // Special fused fast path for const op col (e.g. 1 - l_discount, 1 + l_tax)
             if (b.left() instanceof BoundExpr.Const lc && b.right() instanceof BoundExpr.ColRef rc
-                    && rc.type() == DataType.DOUBLE && input.vectors[rc.index()].validity.allValid) {
+                    && rc.type() == DataType.DOUBLE) {
                 double lv = lc.asDouble();
                 double[] c = ((DoubleColumnVector) input.vectors[rc.index()]).data;
                 if (idx == null) {
@@ -548,7 +682,6 @@ public final class ExprEvaluator {
                 }
                 return true;
             }
-            // General vectorized binary tree using scratch buffers
             double[] rightBuf = scratch[depth];
             if (!evalDoubleVec(b.left(), input, idx, count, dst, depth + 1, scratch, simd)) return false;
             if (!evalDoubleVec(b.right(), input, idx, count, rightBuf, depth + 1, scratch, simd)) return false;
@@ -566,7 +699,6 @@ public final class ExprEvaluator {
         }
         if (expr instanceof BoundExpr.ColRef cr) {
             ColumnVector v = input.vectors[cr.index()];
-            if (!v.validity.allValid) return false;
             if (v instanceof DoubleColumnVector dv) {
                 double[] src = dv.data;
                 if (idx == null) System.arraycopy(src, 0, dst, 0, count);
@@ -588,7 +720,6 @@ public final class ExprEvaluator {
         }
         if (expr instanceof BoundExpr.AggRef ar) {
             ColumnVector v = input.vectors[ar.aggIndex()];
-            if (!v.validity.allValid) return false;
             if (v instanceof DoubleColumnVector dv) {
                 double[] src = dv.data;
                 if (idx == null) System.arraycopy(src, 0, dst, 0, count);
@@ -597,6 +728,56 @@ public final class ExprEvaluator {
             }
         }
         return false;
+    }
+
+    private static void evalStringRef(BoundExpr expr, DataChunk chunk, int row, byte[][] ref, int[] offLen) {
+        switch (expr) {
+            case BoundExpr.Const c -> {
+                ref[0] = c.stringBytes(); offLen[0] = 0; offLen[1] = c.stringBytes().length;
+            }
+            case BoundExpr.ColRef cr -> {
+                StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
+                ref[0] = sv.getBytesRef(row); offLen[0] = sv.getOffset(row); offLen[1] = sv.getLength(row);
+            }
+            case BoundExpr.AggRef ar -> {
+                StringColumnVector sv = (StringColumnVector) chunk.vectors[ar.aggIndex()];
+                ref[0] = sv.getBytesRef(row); offLen[0] = sv.getOffset(row); offLen[1] = sv.getLength(row);
+            }
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) {
+                        evalStringRef(a, chunk, row, ref, offLen);
+                        return;
+                    }
+                }
+            }
+            case BoundExpr.Case cs -> {
+                for (BoundExpr.CaseBranch br : cs.branches()) {
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) {
+                        evalStringRef(br.result(), chunk, row, ref, offLen);
+                        return;
+                    }
+                }
+                if (cs.elseExpr() != null) evalStringRef(cs.elseExpr(), chunk, row, ref, offLen);
+            }
+            case BoundExpr.Cast ce -> {
+                String s = switch (ce.expr().type()) {
+                    case INTEGER -> String.valueOf(evalIntRow(ce.expr(), chunk, row));
+                    case DATE -> DateUtil.formatDate(evalIntRow(ce.expr(), chunk, row));
+                    case BIGINT -> String.valueOf(evalLongRow(ce.expr(), chunk, row));
+                    case DOUBLE -> String.valueOf(evalDoubleRow(ce.expr(), chunk, row));
+                    case BOOLEAN -> evalTriStateRow(ce.expr(), chunk, row) == TRUE ? "true" : "false";
+                    case VARCHAR -> null;
+                };
+                if (s != null) {
+                    byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    ref[0] = b; offLen[0] = 0; offLen[1] = b.length;
+                } else {
+                    evalStringRef(ce.expr(), chunk, row, ref, offLen);
+                }
+            }
+            default -> throw new UnsupportedOperationException("evalStringRef: " + expr);
+        }
     }
 
     public static int evalIntRow(BoundExpr expr, DataChunk chunk, int row) {
@@ -614,7 +795,7 @@ public final class ExprEvaluator {
                     default -> throw new IllegalArgumentException("Unsupported EXTRACT field: " + ex.field());
                 };
             }
-            case BoundExpr.Cast ce -> (int) evalDoubleRow(ce.expr(), chunk, row);
+            case BoundExpr.Cast ce -> (int) Math.round(evalDoubleRow(ce.expr(), chunk, row));
             case BoundExpr.Binary b -> {
                 int l = evalIntRow(b.left(), chunk, row);
                 int r = evalIntRow(b.right(), chunk, row);
@@ -626,9 +807,15 @@ public final class ExprEvaluator {
                     default -> throw new UnsupportedOperationException("Int binary op: " + b.op());
                 };
             }
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) yield evalIntRow(a, chunk, row);
+                }
+                yield 0;
+            }
             case BoundExpr.Case cs -> {
                 for (BoundExpr.CaseBranch br : cs.branches()) {
-                    if (evalPredicateRow(br.cond(), chunk, row)) yield evalIntRow(br.result(), chunk, row);
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) yield evalIntRow(br.result(), chunk, row);
                 }
                 yield cs.elseExpr() != null ? evalIntRow(cs.elseExpr(), chunk, row) : 0;
             }
@@ -649,7 +836,7 @@ public final class ExprEvaluator {
             }
             case BoundExpr.Unary u -> u.op().equals("-") ? -evalLongRow(u.operand(), chunk, row) : evalLongRow(u.operand(), chunk, row);
             case BoundExpr.Extract ex -> evalIntRow(ex, chunk, row);
-            case BoundExpr.Cast ce -> (long) evalDoubleRow(ce.expr(), chunk, row);
+            case BoundExpr.Cast ce -> Math.round(evalDoubleRow(ce.expr(), chunk, row));
             case BoundExpr.Binary b -> {
                 long l = evalLongRow(b.left(), chunk, row);
                 long r = evalLongRow(b.right(), chunk, row);
@@ -660,6 +847,18 @@ public final class ExprEvaluator {
                     case "/" -> l / r;
                     default -> throw new UnsupportedOperationException("Long binary op: " + b.op());
                 };
+            }
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) yield evalLongRow(a, chunk, row);
+                }
+                yield 0L;
+            }
+            case BoundExpr.Case cs -> {
+                for (BoundExpr.CaseBranch br : cs.branches()) {
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) yield evalLongRow(br.result(), chunk, row);
+                }
+                yield cs.elseExpr() != null ? evalLongRow(cs.elseExpr(), chunk, row) : 0L;
             }
             default -> throw new UnsupportedOperationException("evalLongRow: " + expr);
         };
@@ -694,9 +893,15 @@ public final class ExprEvaluator {
                     default -> throw new UnsupportedOperationException("Double binary op: " + b.op());
                 };
             }
+            case BoundExpr.Coalesce co -> {
+                for (BoundExpr a : co.args()) {
+                    if (!isNullRow(a, chunk, row)) yield evalDoubleRow(a, chunk, row);
+                }
+                yield 0.0;
+            }
             case BoundExpr.Case cs -> {
                 for (BoundExpr.CaseBranch br : cs.branches()) {
-                    if (evalPredicateRow(br.cond(), chunk, row)) yield evalDoubleRow(br.result(), chunk, row);
+                    if (evalTriStateRow(br.cond(), chunk, row) == TRUE) yield evalDoubleRow(br.result(), chunk, row);
                 }
                 yield cs.elseExpr() != null ? evalDoubleRow(cs.elseExpr(), chunk, row) : 0.0;
             }

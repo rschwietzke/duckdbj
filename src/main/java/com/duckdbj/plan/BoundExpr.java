@@ -21,6 +21,7 @@ public sealed interface BoundExpr permits
         BoundExpr.Extract,
         BoundExpr.Cast,
         BoundExpr.AggRef,
+        BoundExpr.Coalesce,
         BoundExpr.Case {
 
     DataType type();
@@ -206,6 +207,18 @@ public sealed interface BoundExpr permits
         @Override public String pretty() { return "CASE ... END"; }
     }
 
+    record Coalesce(List<BoundExpr> args, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) {
+            for (BoundExpr a : args) a.collectColumns(out);
+        }
+        @Override public BoundExpr remap(int[] map) {
+            return new Coalesce(args.stream().map(a -> a.remap(map)).toList(), type);
+        }
+        @Override public String pretty() {
+            return "COALESCE(" + String.join(", ", args.stream().map(BoundExpr::pretty).toList()) + ")";
+        }
+    }
+
     record AggSpec(AggFunc func, BoundExpr arg, DataType outputType, String label) {
         public enum AggFunc { SUM, AVG, COUNT_STAR, COUNT, MIN, MAX }
 
@@ -222,5 +235,9 @@ public sealed interface BoundExpr permits
         }
     }
 
-    record SortKey(int colIndex, boolean ascending) {}
+    record SortKey(int colIndex, boolean ascending, boolean nullsFirst) {
+        public SortKey(int colIndex, boolean ascending) {
+            this(colIndex, ascending, false);
+        }
+    }
 }

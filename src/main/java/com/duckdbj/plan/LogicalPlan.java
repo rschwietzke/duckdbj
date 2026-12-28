@@ -8,6 +8,7 @@ import java.util.List;
  * Sealed logical plan operators representing the relational algebra tree.
  */
 public sealed interface LogicalPlan permits
+        LogicalPlan.SingleRow,
         LogicalPlan.Scan,
         LogicalPlan.Filter,
         LogicalPlan.Project,
@@ -20,6 +21,14 @@ public sealed interface LogicalPlan permits
     String[] outputNames();
     DataType[] outputTypes();
     double estimatedRows();
+
+    record SingleRow() implements LogicalPlan {
+        private static final String[] EMPTY_NAMES = new String[0];
+        private static final DataType[] EMPTY_TYPES = new DataType[0];
+        @Override public String[] outputNames() { return EMPTY_NAMES; }
+        @Override public DataType[] outputTypes() { return EMPTY_TYPES; }
+        @Override public double estimatedRows() { return 1.0; }
+    }
 
     record Scan(
             Table table,
@@ -84,8 +93,12 @@ public sealed interface LogicalPlan permits
     record TopN(
             LogicalPlan input,
             List<BoundExpr.SortKey> keys,
-            int limit
+            int limit,
+            int offset
     ) implements LogicalPlan {
+        public TopN(LogicalPlan input, List<BoundExpr.SortKey> keys, int limit) {
+            this(input, keys, limit, 0);
+        }
         @Override public String[] outputNames() { return input.outputNames(); }
         @Override public DataType[] outputTypes() { return input.outputTypes(); }
         @Override public double estimatedRows() { return Math.min(input.estimatedRows(), limit); }
@@ -93,8 +106,12 @@ public sealed interface LogicalPlan permits
 
     record Limit(
             LogicalPlan input,
-            int limit
+            int limit,
+            int offset
     ) implements LogicalPlan {
+        public Limit(LogicalPlan input, int limit) {
+            this(input, limit, 0);
+        }
         @Override public String[] outputNames() { return input.outputNames(); }
         @Override public DataType[] outputTypes() { return input.outputTypes(); }
         @Override public double estimatedRows() { return Math.min(input.estimatedRows(), limit); }

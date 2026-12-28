@@ -1,0 +1,126 @@
+# origin: duckdb/test/sql/projection/ & duckdb/test/sql/aggregate/distinct/
+# description: Test SELECT without FROM, CASE, COALESCE, CAST, EXTRACT, DATE +/- INTERVAL, and DISTINCT
+# group: [projection]
+
+# SELECT without FROM
+query IRRT
+SELECT 1 + 2, 10 / 4, 2.5 * 4, 'hello';
+----
+3	2.5	10.0	hello
+
+query TTTT
+SELECT COALESCE(NULL, 'a'), COALESCE(NULL, NULL, 'b'), COALESCE('x', 'y'), COALESCE(NULL, NULL);
+----
+a	b	x	NULL
+
+query IR
+SELECT COALESCE(NULL, 42), COALESCE(NULL, 1.5, 2.5);
+----
+42	1.5
+
+query TT
+SELECT CASE WHEN 1 = 1 THEN 'yes' ELSE 'no' END, CASE WHEN 1 = 2 THEN 'yes' END;
+----
+yes	NULL
+
+query T
+SELECT CASE WHEN NULL THEN 'yes' WHEN false THEN 'no' ELSE 'fallback' END;
+----
+fallback
+
+query I
+SELECT EXTRACT(YEAR FROM DATE '1996-02-29');
+----
+1996
+
+query I
+SELECT EXTRACT(MONTH FROM DATE '1996-02-29');
+----
+2
+
+query I
+SELECT EXTRACT(DAY FROM DATE '1996-02-29');
+----
+29
+
+query T
+SELECT DATE '1996-02-29' + INTERVAL '1' DAY;
+----
+1996-03-01
+
+query T
+SELECT DATE '1996-01-31' + INTERVAL '1' MONTH;
+----
+1996-02-29
+
+query T
+SELECT DATE '2000-03-01' - INTERVAL '1' YEAR;
+----
+1999-03-01
+
+# SELECT without FROM with WHERE
+query I
+SELECT 42 WHERE 1 = 1;
+----
+42
+
+query I
+SELECT 42 WHERE 1 = 2;
+----
+
+# DISTINCT over table with NULLs and duplicates
+statement ok
+CREATE TABLE d(i INTEGER, s VARCHAR, b BOOLEAN);
+
+statement ok
+INSERT INTO d VALUES
+    (1, 'a', true),
+    (1, 'a', true),
+    (2, 'b', false),
+    (2, NULL, false),
+    (NULL, 'a', true),
+    (NULL, 'a', true),
+    (NULL, NULL, NULL),
+    (NULL, NULL, NULL),
+    (0, '', false);
+
+query I
+SELECT DISTINCT i FROM d ORDER BY i NULLS FIRST;
+----
+NULL
+0
+1
+2
+
+query IT
+SELECT DISTINCT i, s FROM d ORDER BY i NULLS FIRST, s NULLS FIRST;
+----
+NULL	NULL
+NULL	a
+0	(empty)
+1	a
+2	NULL
+2	b
+
+query T
+SELECT DISTINCT b FROM d ORDER BY b NULLS FIRST;
+----
+NULL
+false
+true
+
+# COALESCE and CASE over table columns with NULLs
+query IT
+SELECT COALESCE(i, -1) AS ci, COALESCE(s, 'missing') AS cs FROM d ORDER BY ci, cs LIMIT 5;
+----
+-1	a
+-1	a
+-1	missing
+-1	missing
+0	(empty)
+
+# CAST over table columns
+query IR
+SELECT CAST(12.9 AS INTEGER), CAST(7 AS DOUBLE);
+----
+13	7.0

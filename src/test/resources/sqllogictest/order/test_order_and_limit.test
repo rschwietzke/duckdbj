@@ -1,0 +1,136 @@
+# origin: duckdb/test/sql/order/ & duckdb/test/sql/limit/test_limit0.test
+# description: Test ORDER BY, NULLS FIRST/LAST, LIMIT, LIMIT 0, OFFSET, hidden ORDER BY, and TopN ties
+# group: [order]
+
+statement ok
+CREATE TABLE items(id INTEGER, grp INTEGER, val DOUBLE, s VARCHAR);
+
+statement ok
+INSERT INTO items VALUES
+    (1, 1, 10.0, 'c'),
+    (2, 1, NULL, 'a'),
+    (3, 2, 30.0, NULL),
+    (4, 2, 20.0, 'b'),
+    (5, 1, 20.0, 'a'),
+    (6, 2, NULL, 'd'),
+    (7, 3, -5.0, '');
+
+# Default NULL order in DuckDB 2.0 is NULLS LAST for both ASC and DESC
+query IR
+SELECT id, val FROM items ORDER BY val ASC, id ASC;
+----
+7	-5.0
+1	10.0
+4	20.0
+5	20.0
+3	30.0
+2	NULL
+6	NULL
+
+query IR
+SELECT id, val FROM items ORDER BY val DESC, id ASC;
+----
+3	30.0
+4	20.0
+5	20.0
+1	10.0
+7	-5.0
+2	NULL
+6	NULL
+
+# Explicit NULLS FIRST
+query IR
+SELECT id, val FROM items ORDER BY val ASC NULLS FIRST, id ASC;
+----
+2	NULL
+6	NULL
+7	-5.0
+1	10.0
+4	20.0
+5	20.0
+3	30.0
+
+query IR
+SELECT id, val FROM items ORDER BY val DESC NULLS FIRST, id ASC;
+----
+2	NULL
+6	NULL
+3	30.0
+4	20.0
+5	20.0
+1	10.0
+7	-5.0
+
+# Explicit NULLS LAST with LIMIT / OFFSET (TopN path)
+query IR
+SELECT id, val FROM items ORDER BY val ASC NULLS LAST, id ASC LIMIT 3 OFFSET 2;
+----
+4	20.0
+5	20.0
+3	30.0
+
+query IR
+SELECT id, val FROM items ORDER BY val ASC NULLS FIRST, id ASC LIMIT 3 OFFSET 1;
+----
+6	NULL
+7	-5.0
+1	10.0
+
+# LIMIT 0
+query IR
+SELECT id, val FROM items ORDER BY val LIMIT 0;
+----
+
+query IR
+SELECT id, val FROM items LIMIT 0;
+----
+
+# OFFSET past end of result
+query IR
+SELECT id, val FROM items ORDER BY id LIMIT 5 OFFSET 100;
+----
+
+# OFFSET without LIMIT
+query I
+SELECT id FROM items ORDER BY id OFFSET 4;
+----
+5
+6
+7
+
+# Hidden ORDER BY column (not in SELECT list)
+query I
+SELECT id FROM items ORDER BY val ASC NULLS LAST, id ASC LIMIT 4;
+----
+7
+1
+4
+5
+
+query I
+SELECT id FROM items ORDER BY s DESC NULLS FIRST, id ASC LIMIT 4;
+----
+3
+6
+1
+4
+
+# ORDER BY with LIMIT/OFFSET in opposite order (OFFSET ... LIMIT ...)
+query I
+SELECT id FROM items ORDER BY id OFFSET 2 LIMIT 3;
+----
+3
+4
+5
+
+# Multi-key ORDER BY string with empty string vs NULL
+query IT
+SELECT id, s FROM items ORDER BY s ASC NULLS FIRST, id ASC;
+----
+3	NULL
+7	(empty)
+2	a
+5	a
+4	b
+1	c
+6	d
