@@ -1,0 +1,479 @@
+package com.duckdbj.exec;
+
+import com.duckdbj.types.DataType;
+import com.duckdbj.vector.DataChunk;
+import com.duckdbj.vector.DoubleColumnVector;
+import com.duckdbj.vector.IntColumnVector;
+import com.duckdbj.vector.LongColumnVector;
+import com.duckdbj.vector.StringColumnVector;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.Future;
+
+/**
+ * High-performance HashJoin hash table with specialized layouts:
+ *  - Mode DIRECT_INT: O(1) direct-indexed array for dense unique INTEGER/DATE keys (zero hashing!)
+ *  - Mode INT_KEY: single INTEGER/DATE key + optional 64-bit word Bloom filter + min/max range filter
+ *  - Mode LONG_KEY: single BIGINT key OR packed 2x INT composite key + Bloom filter + min/max range filter
+ *  - Mode GENERAL: arbitrary multi-column keys (including VARCHAR)
+ * Uses parallel disjoint-bucket linking when n >= 32,768 and threads > 1.
+ */
+public final class HashJoinTable {
+    public enum Mode { DIRECT_INT, INT_KEY, LONG_KEY, GENERAL }
+
+    public Mode mode;
+    public final DataType[] buildTypes;
+    public final int[] buildKeyCols;
+    public final ColumnarBuffer payload;
+
+    // Direct-index array for unique dense integer keys
+    public int[] directRow;
+
+    // Hash bucket chains
+    public int[] head;
+    public int[] next;
+    public int mask;
+
+    // Specialized key arrays & min/max + Bloom filter
+    public int[] intKeys;
+    public long[] longKeys;
+    public int minInt = Integer.MAX_VALUE;
+    public int maxInt = Integer.MIN_VALUE;
+    public long minLong = Long.MAX_VALUE;
+    public long maxLong = Long.MIN_VALUE;
+    public long[] bloom; // 64-bit word Bloom filter
+    public int bloomMask;
+    public boolean useBloom;
+
+    public HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload, boolean useBloom) {
+        this(buildTypes, buildKeyCols, payload, useBloom, null);
+    }
+
+    public HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload,
+                         boolean useBloom, ExecutionContext ctx) {
+        this.buildTypes = buildTypes;
+        this.buildKeyCols = buildKeyCols;
+        this.payload = payload;
+        this.useBloom = useBloom;
+
+        if (buildKeyCols.length == 1 && isIntOrDate(buildTypes[buildKeyCols[0]])) {
+            this.mode = Mode.INT_KEY;
+        } else if (buildKeyCols.length == 1 && buildTypes[buildKeyCols[0]] == DataType.BIGINT) {
+            this.mode = Mode.LONG_KEY;
+        } else if (buildKeyCols.length == 2
+                && isIntOrDate(buildTypes[buildKeyCols[0]])
+                && isIntOrDate(buildTypes[buildKeyCols[1]])) {
+            this.mode = Mode.LONG_KEY;
+        } else {
+            this.mode = Mode.GENERAL;
+        }
+        buildIndex(ctx);
+    }
+
+    private static boolean isIntOrDate(DataType t) {
+        return t == DataType.INTEGER || t == DataType.DATE;
+    }
+
+    private boolean tryBuildDirectInt(int n) {
+        int kc = buildKeyCols[0];
+        int[] kCol = payload.intCols[kc];
+        boolean hasNulls = payload.nullBits[kc] != null;
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
+        int valid = 0;
+        for (int r = 0; r < n; r++) {
+            if (hasNulls && !payload.isValid(kc, r)) continue;
+            int k = kCol[r];
+            if (k < min) min = k;
+            if (k > max) max = k;
+            valid++;
+        }
+        if (valid == 0) {
+            return false;
+        }
+        this.minInt = min;
+        this.maxInt = max;
+        this.intKeys = kCol;
+
+        long range = (long) max - (long) min + 1L;
+        long maxAllowed = Math.min(12_000_000L, Math.max(65_536L, (long) valid * 4L));
+        if (range <= 0 || range > maxAllowed) {
+            return false;
+        }
+        int[] direct = new int[(int) range];
+        Arrays.fill(direct, -1);
+        for (int r = 0; r < n; r++) {
+            if (hasNulls && !payload.isValid(kc, r)) continue;
+            int idx = kCol[r] - min;
+            if (direct[idx] != -1) {
+                // Duplicate key -> fall back to chained INT_KEY
+                return false;
+            }
+            direct[idx] = r;
+        }
+        this.directRow = direct;
+        this.mode = Mode.DIRECT_INT;
+        this.useBloom = false;
+        return true;
+    }
+
+    private void buildIndex(ExecutionContext ctx) {
+        int n = payload.rowCount;
+        if (n == 0) {
+            this.head = new int[16];
+            Arrays.fill(head, -1);
+            this.next = new int[0];
+            this.mask = 15;
+            this.useBloom = false;
+            return;
+        }
+
+        // Try zero-hash DIRECT_INT lookup for dense unique integer/date keys
+        if (mode == Mode.INT_KEY && tryBuildDirectInt(n)) {
+            return;
+        }
+
+        int threads = (ctx != null && n >= 32_768) ? Math.min(ctx.threads(), 8) : 1;
+        int buckets = Math.max(16, Integer.highestOneBit(Math.max(1, n * 2 - 1)) << 1);
+        this.head = new int[buckets];
+        Arrays.fill(head, -1);
+        this.next = new int[n];
+        this.mask = buckets - 1;
+
+        // Size Bloom filter (~16 bits per build row, min 1024 bits, power-of-2 longs)
+        if (useBloom && mode != Mode.GENERAL) {
+            int bloomLongs = Math.max(16, Integer.highestOneBit(Math.max(1, (n / 2) - 1)) << 1);
+            bloomLongs = Math.min(bloomLongs, 1 << 20); // cap at 8 MB
+            this.bloom = new long[bloomLongs];
+            this.bloomMask = bloomLongs - 1;
+        } else {
+            this.useBloom = false;
+        }
+
+        switch (mode) {
+            case INT_KEY -> buildIntKey(n, buckets, threads, ctx);
+            case LONG_KEY -> buildLongKey(n, buckets, threads, ctx);
+            case GENERAL -> {
+                for (int r = 0; r < n; r++) {
+                    if (anyNull(r)) {
+                        next[r] = -1;
+                        continue;
+                    }
+                    long h = hashBuildRow(r);
+                    int b = ((int) h) & mask;
+                    next[r] = head[b];
+                    head[b] = r;
+                }
+            }
+            case DIRECT_INT -> throw new IllegalStateException();
+        }
+    }
+
+    private void buildIntKey(int n, int buckets, int threads, ExecutionContext ctx) {
+        int kc = buildKeyCols[0];
+        int[] kCol = payload.intCols[kc];
+        this.intKeys = kCol;
+        boolean hasNulls = payload.nullBits[kc] != null;
+
+        if (threads <= 1) {
+            int min = Integer.MAX_VALUE;
+            int max = Integer.MIN_VALUE;
+            for (int r = 0; r < n; r++) {
+                if (hasNulls && !payload.isValid(kc, r)) {
+                    next[r] = -1;
+                    continue;
+                }
+                int k = kCol[r];
+                if (k < min) min = k;
+                if (k > max) max = k;
+                int h = mix32(k);
+                int b = h & mask;
+                next[r] = head[b];
+                head[b] = r;
+                if (useBloom) {
+                    int word = h & bloomMask;
+                    bloom[word] |= (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+                }
+            }
+            this.minInt = min;
+            this.maxInt = max;
+            return;
+        }
+
+        // Parallel hash computation + disjoint bucket linking (lock-free, deterministic!)
+        int[] hashes = new int[n];
+        int[] localMin = new int[threads];
+        int[] localMax = new int[threads];
+        Arrays.fill(localMin, Integer.MAX_VALUE);
+        Arrays.fill(localMax, Integer.MIN_VALUE);
+        int chunk = (n + threads - 1) / threads;
+        List<Future<?>> futures = new ArrayList<>(threads);
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            futures.add(ctx.executor().submit(() -> {
+                int mn = Integer.MAX_VALUE, mx = Integer.MIN_VALUE;
+                for (int r = start; r < end; r++) {
+                    if (hasNulls && !payload.isValid(kc, r)) {
+                        next[r] = -1;
+                        continue;
+                    }
+                    int k = kCol[r];
+                    if (k < mn) mn = k;
+                    if (k > mx) mx = k;
+                    hashes[r] = mix32(k);
+                }
+                localMin[tid] = mn;
+                localMax[tid] = mx;
+            }));
+        }
+        HashJoinBuildSink.waitAll(futures);
+        int min = Integer.MAX_VALUE, max = Integer.MIN_VALUE;
+        for (int t = 0; t < threads; t++) {
+            if (localMin[t] < min) min = localMin[t];
+            if (localMax[t] > max) max = localMax[t];
+        }
+        this.minInt = min;
+        this.maxInt = max;
+
+        int bChunk = (buckets + threads - 1) / threads;
+        futures.clear();
+        for (int t = 0; t < threads; t++) {
+            final int bStart = t * bChunk;
+            final int bEnd = Math.min(buckets, bStart + bChunk);
+            futures.add(ctx.executor().submit(() -> {
+                for (int r = 0; r < n; r++) {
+                    if (hasNulls && !payload.isValid(kc, r)) continue;
+                    int h = hashes[r];
+                    int b = h & mask;
+                    if (b >= bStart && b < bEnd) {
+                        next[r] = head[b];
+                        head[b] = r;
+                    }
+                }
+            }));
+        }
+        if (useBloom) {
+            // Bloom words can be populated in disjoint word slices or single fast pass after bucket links
+            for (int r = 0; r < n; r++) {
+                if (hasNulls && !payload.isValid(kc, r)) continue;
+                int h = hashes[r];
+                int word = h & bloomMask;
+                bloom[word] |= (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+            }
+        }
+        HashJoinBuildSink.waitAll(futures);
+    }
+
+    private void buildLongKey(int n, int buckets, int threads, ExecutionContext ctx) {
+        long[] keys;
+        if (buildKeyCols.length == 1) {
+            keys = payload.longCols[buildKeyCols[0]];
+        } else {
+            int[] k0 = payload.intCols[buildKeyCols[0]];
+            int[] k1 = payload.intCols[buildKeyCols[1]];
+            keys = new long[n];
+            if (threads > 1) {
+                int chunk = (n + threads - 1) / threads;
+                List<Future<?>> fs = new ArrayList<>(threads);
+                for (int t = 0; t < threads; t++) {
+                    final int s = t * chunk, e = Math.min(n, s + chunk);
+                    fs.add(ctx.executor().submit(() -> {
+                        for (int r = s; r < e; r++) keys[r] = packTwoInts(k0[r], k1[r]);
+                    }));
+                }
+                HashJoinBuildSink.waitAll(fs);
+            } else {
+                for (int r = 0; r < n; r++) keys[r] = packTwoInts(k0[r], k1[r]);
+            }
+        }
+        this.longKeys = keys;
+        boolean hasNulls = false;
+        for (int kc : buildKeyCols) {
+            if (payload.nullBits[kc] != null) hasNulls = true;
+        }
+        final boolean nullCheck = hasNulls;
+
+        if (threads <= 1) {
+            long min = Long.MAX_VALUE;
+            long max = Long.MIN_VALUE;
+            for (int r = 0; r < n; r++) {
+                if (nullCheck && anyNull(r)) {
+                    next[r] = -1;
+                    continue;
+                }
+                long k = keys[r];
+                if (k < min) min = k;
+                if (k > max) max = k;
+                long h = mix64(k);
+                int b = ((int) h) & mask;
+                next[r] = head[b];
+                head[b] = r;
+                if (useBloom) {
+                    int word = ((int) h) & bloomMask;
+                    bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                }
+            }
+            this.minLong = min;
+            this.maxLong = max;
+            return;
+        }
+
+        long[] hashes = new long[n];
+        long[] localMin = new long[threads];
+        long[] localMax = new long[threads];
+        Arrays.fill(localMin, Long.MAX_VALUE);
+        Arrays.fill(localMax, Long.MIN_VALUE);
+        int chunk = (n + threads - 1) / threads;
+        List<Future<?>> futures = new ArrayList<>(threads);
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            futures.add(ctx.executor().submit(() -> {
+                long mn = Long.MAX_VALUE, mx = Long.MIN_VALUE;
+                for (int r = start; r < end; r++) {
+                    if (nullCheck && anyNull(r)) {
+                        next[r] = -1;
+                        continue;
+                    }
+                    long k = keys[r];
+                    if (k < mn) mn = k;
+                    if (k > mx) mx = k;
+                    hashes[r] = mix64(k);
+                }
+                localMin[tid] = mn;
+                localMax[tid] = mx;
+            }));
+        }
+        HashJoinBuildSink.waitAll(futures);
+        long min = Long.MAX_VALUE, max = Long.MIN_VALUE;
+        for (int t = 0; t < threads; t++) {
+            if (localMin[t] < min) min = localMin[t];
+            if (localMax[t] > max) max = localMax[t];
+        }
+        this.minLong = min;
+        this.maxLong = max;
+
+        int bChunk = (buckets + threads - 1) / threads;
+        futures.clear();
+        for (int t = 0; t < threads; t++) {
+            final int bStart = t * bChunk;
+            final int bEnd = Math.min(buckets, bStart + bChunk);
+            futures.add(ctx.executor().submit(() -> {
+                for (int r = 0; r < n; r++) {
+                    if (nullCheck && anyNull(r)) continue;
+                    long h = hashes[r];
+                    int b = ((int) h) & mask;
+                    if (b >= bStart && b < bEnd) {
+                        next[r] = head[b];
+                        head[b] = r;
+                    }
+                }
+            }));
+        }
+        if (useBloom) {
+            for (int r = 0; r < n; r++) {
+                if (nullCheck && anyNull(r)) continue;
+                long h = hashes[r];
+                int word = ((int) h) & bloomMask;
+                bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+            }
+        }
+        HashJoinBuildSink.waitAll(futures);
+    }
+
+    private boolean anyNull(int row) {
+        for (int kc : buildKeyCols) {
+            if (!payload.isValid(kc, row)) return true;
+        }
+        return false;
+    }
+
+    public boolean probeBloomInt(int h) {
+        long w = bloom[h & bloomMask];
+        long m = (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+        return (w & m) == m;
+    }
+
+    public boolean probeBloomLong(long h) {
+        long w = bloom[((int) h) & bloomMask];
+        long m = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+        return (w & m) == m;
+    }
+
+    public static int mix32(int x) {
+        x = ((x >>> 16) ^ x) * 0x45d9f3b;
+        x = ((x >>> 16) ^ x) * 0x45d9f3b;
+        return (x >>> 16) ^ x;
+    }
+
+    public static long mix64(long x) {
+        x = (x ^ (x >>> 30)) * 0xbf58476d1ce4e5b9L;
+        x = (x ^ (x >>> 27)) * 0x94d049bb133111ebL;
+        return x ^ (x >>> 31);
+    }
+
+    public static long packTwoInts(int a, int b) {
+        return (((long) a) << 32) | (b & 0xFFFFFFFFL);
+    }
+
+    public long hashBuildRow(int row) {
+        long h = 0xcbf29ce484222325L;
+        for (int kc : buildKeyCols) {
+            long kh = switch (buildTypes[kc]) {
+                case INTEGER, DATE -> mix64(payload.intCols[kc][row]);
+                case BIGINT -> mix64(payload.longCols[kc][row]);
+                case DOUBLE -> mix64(Double.doubleToRawLongBits(payload.doubleCols[kc][row]));
+                case BOOLEAN -> payload.boolCols[kc][row];
+                case VARCHAR -> StringColumnVector.hashBytes(payload.strBytes[kc], payload.strOffsets[kc][row], payload.strLengths[kc][row]);
+            };
+            h = mix64(h ^ kh);
+        }
+        return h;
+    }
+
+    public long hashProbeRow(DataChunk probe, int[] probeKeyCols, int row) {
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < probeKeyCols.length; i++) {
+            int pc = probeKeyCols[i];
+            long kh = switch (buildTypes[buildKeyCols[i]]) {
+                case INTEGER, DATE -> mix64(((IntColumnVector) probe.vectors[pc]).data[row]);
+                case BIGINT -> mix64(((LongColumnVector) probe.vectors[pc]).data[row]);
+                case DOUBLE -> mix64(Double.doubleToRawLongBits(((DoubleColumnVector) probe.vectors[pc]).data[row]));
+                case BOOLEAN -> ((com.duckdbj.vector.BooleanColumnVector) probe.vectors[pc]).data[row];
+                case VARCHAR -> {
+                    StringColumnVector sv = (StringColumnVector) probe.vectors[pc];
+                    yield StringColumnVector.hashBytes(sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row));
+                }
+            };
+            h = mix64(h ^ kh);
+        }
+        return h;
+    }
+
+    public boolean keysEqual(int buildRow, DataChunk probe, int[] probeKeyCols, int probeRow) {
+        for (int i = 0; i < buildKeyCols.length; i++) {
+            int bc = buildKeyCols[i];
+            int pc = probeKeyCols[i];
+            boolean eq = switch (buildTypes[bc]) {
+                case INTEGER, DATE -> payload.intCols[bc][buildRow] == ((IntColumnVector) probe.vectors[pc]).data[probeRow];
+                case BIGINT -> payload.longCols[bc][buildRow] == ((LongColumnVector) probe.vectors[pc]).data[probeRow];
+                case DOUBLE -> payload.doubleCols[bc][buildRow] == ((DoubleColumnVector) probe.vectors[pc]).data[probeRow];
+                case BOOLEAN -> payload.boolCols[bc][buildRow] == ((com.duckdbj.vector.BooleanColumnVector) probe.vectors[pc]).data[probeRow];
+                case VARCHAR -> {
+                    StringColumnVector sv = (StringColumnVector) probe.vectors[pc];
+                    int blen = payload.strLengths[bc][buildRow];
+                    int plen = sv.getLength(probeRow);
+                    yield blen == plen && Arrays.equals(
+                            payload.strBytes[bc], payload.strOffsets[bc][buildRow], payload.strOffsets[bc][buildRow] + blen,
+                            sv.getBytesRef(probeRow), sv.getOffset(probeRow), sv.getOffset(probeRow) + plen);
+                }
+            };
+            if (!eq) return false;
+        }
+        return true;
+    }
+}

@@ -1,0 +1,5 @@
+target/
+.idea/
+*.iml
+tpch_data/
+.DS_Store

@@ -1,0 +1,226 @@
+package com.duckdbj.plan;
+
+import com.duckdbj.types.DataType;
+import com.duckdbj.types.DateUtil;
+import java.nio.charset.StandardCharsets;
+import java.util.BitSet;
+import java.util.List;
+
+/**
+ * Typed bound expressions referencing input columns by integer index.
+ */
+public sealed interface BoundExpr permits
+        BoundExpr.Const,
+        BoundExpr.ColRef,
+        BoundExpr.Unary,
+        BoundExpr.Binary,
+        BoundExpr.Between,
+        BoundExpr.Like,
+        BoundExpr.InList,
+        BoundExpr.IsNull,
+        BoundExpr.Extract,
+        BoundExpr.Cast,
+        BoundExpr.AggRef,
+        BoundExpr.Case {
+
+    DataType type();
+
+    void collectColumns(BitSet out);
+
+    BoundExpr remap(int[] map);
+
+    String pretty();
+
+    record Const(DataType type, Object value, byte[] stringBytes) implements BoundExpr {
+        public static Const ofInt(int v) { return new Const(DataType.INTEGER, v, null); }
+        public static Const ofLong(long v) { return new Const(DataType.BIGINT, v, null); }
+        public static Const ofDouble(double v) { return new Const(DataType.DOUBLE, v, null); }
+        public static Const ofBool(boolean v) { return new Const(DataType.BOOLEAN, v, null); }
+        public static Const ofDate(int epochDays) { return new Const(DataType.DATE, epochDays, null); }
+        public static Const ofString(String s) { return new Const(DataType.VARCHAR, s, s.getBytes(StandardCharsets.UTF_8)); }
+        public static Const ofNull(DataType type) { return new Const(type, null, null); }
+        public static Const ofInterval(int amt, String unit) { return new Const(DataType.INTEGER, new int[]{amt}, unit.getBytes(StandardCharsets.UTF_8)); }
+
+        public boolean isNull() { return value == null; }
+        public int asInt() { return ((Number) value).intValue(); }
+        public long asLong() { return ((Number) value).longValue(); }
+        public double asDouble() { return ((Number) value).doubleValue(); }
+        public boolean asBool() { return (Boolean) value; }
+        public String asString() { return (String) value; }
+
+        @Override public void collectColumns(BitSet out) {}
+        @Override public BoundExpr remap(int[] map) { return this; }
+        @Override public String pretty() {
+            if (value == null) return "NULL";
+            if (type == DataType.DATE) return "DATE '" + DateUtil.formatDate((Integer) value) + "'";
+            if (type == DataType.VARCHAR) return "'" + value + "'";
+            return value.toString();
+        }
+    }
+
+    record ColRef(int index, String name, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) { out.set(index); }
+        @Override public BoundExpr remap(int[] map) {
+            int mapped = map[index];
+            if (mapped < 0) {
+                throw new IllegalStateException("Column " + name + " (idx " + index + ") not present in remap");
+            }
+            return new ColRef(mapped, name, type);
+        }
+        @Override public String pretty() { return name; }
+    }
+
+    record Unary(String op, BoundExpr operand, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) { operand.collectColumns(out); }
+        @Override public BoundExpr remap(int[] map) { return new Unary(op, operand.remap(map), type); }
+        @Override public String pretty() { return op + "(" + operand.pretty() + ")"; }
+    }
+
+    record Binary(String op, BoundExpr left, BoundExpr right, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) {
+            left.collectColumns(out);
+            right.collectColumns(out);
+        }
+        @Override public BoundExpr remap(int[] map) {
+            return new Binary(op, left.remap(map), right.remap(map), type);
+        }
+        @Override public String pretty() {
+            return "(" + left.pretty() + " " + op + " " + right.pretty() + ")";
+        }
+    }
+
+    record Between(BoundExpr expr, BoundExpr low, BoundExpr high, boolean negated) implements BoundExpr {
+        @Override public DataType type() { return DataType.BOOLEAN; }
+        @Override public void collectColumns(BitSet out) {
+            expr.collectColumns(out);
+            low.collectColumns(out);
+            high.collectColumns(out);
+        }
+        @Override public BoundExpr remap(int[] map) {
+            return new Between(expr.remap(map), low.remap(map), high.remap(map), negated);
+        }
+        @Override public String pretty() {
+            return expr.pretty() + (negated ? " NOT BETWEEN " : " BETWEEN ") + low.pretty() + " AND " + high.pretty();
+        }
+    }
+
+    record Like(BoundExpr expr, String pattern, byte[] needle, LikeKind kind, boolean negated) implements BoundExpr {
+        public enum LikeKind { EXACT, PREFIX, SUFFIX, CONTAINS, GENERAL }
+
+        public static Like create(BoundExpr expr, String pattern, boolean negated) {
+            int firstPct = pattern.indexOf('%');
+            int lastPct = pattern.lastIndexOf('%');
+            boolean hasUnderscore = pattern.indexOf('_') >= 0;
+            LikeKind kind;
+            String core;
+            if (hasUnderscore) {
+                kind = LikeKind.GENERAL;
+                core = pattern;
+            } else if (firstPct == -1) {
+                kind = LikeKind.EXACT;
+                core = pattern;
+            } else if (firstPct == 0 && lastPct == pattern.length() - 1 && pattern.indexOf('%', 1) == pattern.length() - 1) {
+                kind = LikeKind.CONTAINS;
+                core = pattern.substring(1, pattern.length() - 1);
+            } else if (firstPct == pattern.length() - 1) {
+                kind = LikeKind.PREFIX;
+                core = pattern.substring(0, pattern.length() - 1);
+            } else if (firstPct == 0 && lastPct == 0) {
+                kind = LikeKind.SUFFIX;
+                core = pattern.substring(1);
+            } else {
+                kind = LikeKind.GENERAL;
+                core = pattern;
+            }
+            return new Like(expr, pattern, core.getBytes(StandardCharsets.UTF_8), kind, negated);
+        }
+
+        @Override public DataType type() { return DataType.BOOLEAN; }
+        @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
+        @Override public BoundExpr remap(int[] map) { return new Like(expr.remap(map), pattern, needle, kind, negated); }
+        @Override public String pretty() {
+            return expr.pretty() + (negated ? " NOT LIKE '" : " LIKE '") + pattern + "'";
+        }
+    }
+
+    record InList(BoundExpr expr, List<BoundExpr> values, boolean negated) implements BoundExpr {
+        @Override public DataType type() { return DataType.BOOLEAN; }
+        @Override public void collectColumns(BitSet out) {
+            expr.collectColumns(out);
+            for (BoundExpr v : values) v.collectColumns(out);
+        }
+        @Override public BoundExpr remap(int[] map) {
+            return new InList(expr.remap(map), values.stream().map(v -> v.remap(map)).toList(), negated);
+        }
+        @Override public String pretty() {
+            return expr.pretty() + (negated ? " NOT IN (...)" : " IN (...)");
+        }
+    }
+
+    record IsNull(BoundExpr expr, boolean negated) implements BoundExpr {
+        @Override public DataType type() { return DataType.BOOLEAN; }
+        @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
+        @Override public BoundExpr remap(int[] map) { return new IsNull(expr.remap(map), negated); }
+        @Override public String pretty() {
+            return expr.pretty() + (negated ? " IS NOT NULL" : " IS NULL");
+        }
+    }
+
+    record Extract(String field, BoundExpr expr) implements BoundExpr {
+        @Override public DataType type() { return DataType.INTEGER; }
+        @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
+        @Override public BoundExpr remap(int[] map) { return new Extract(field, expr.remap(map)); }
+        @Override public String pretty() { return "EXTRACT(" + field + " FROM " + expr.pretty() + ")"; }
+    }
+
+    record Cast(BoundExpr expr, DataType targetType) implements BoundExpr {
+        @Override public DataType type() { return targetType; }
+        @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
+        @Override public BoundExpr remap(int[] map) { return new Cast(expr.remap(map), targetType); }
+        @Override public String pretty() { return "CAST(" + expr.pretty() + " AS " + targetType + ")"; }
+    }
+
+    record AggRef(int aggIndex, String label, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) { out.set(aggIndex); }
+        @Override public BoundExpr remap(int[] map) { return new AggRef(map[aggIndex], label, type); }
+        @Override public String pretty() { return label; }
+    }
+
+    record CaseBranch(BoundExpr cond, BoundExpr result) {}
+
+    record Case(List<CaseBranch> branches, BoundExpr elseExpr, DataType type) implements BoundExpr {
+        @Override public void collectColumns(BitSet out) {
+            for (CaseBranch b : branches) {
+                b.cond().collectColumns(out);
+                b.result().collectColumns(out);
+            }
+            if (elseExpr != null) elseExpr.collectColumns(out);
+        }
+        @Override public BoundExpr remap(int[] map) {
+            return new Case(
+                    branches.stream().map(b -> new CaseBranch(b.cond().remap(map), b.result().remap(map))).toList(),
+                    elseExpr != null ? elseExpr.remap(map) : null,
+                    type
+            );
+        }
+        @Override public String pretty() { return "CASE ... END"; }
+    }
+
+    record AggSpec(AggFunc func, BoundExpr arg, DataType outputType, String label) {
+        public enum AggFunc { SUM, AVG, COUNT_STAR, COUNT, MIN, MAX }
+
+        public void collectColumns(BitSet out) {
+            if (arg != null) arg.collectColumns(out);
+        }
+
+        public AggSpec remap(int[] map) {
+            return new AggSpec(func, arg != null ? arg.remap(map) : null, outputType, label);
+        }
+
+        public String pretty() {
+            return func == AggFunc.COUNT_STAR ? "COUNT(*)" : func + "(" + (arg != null ? arg.pretty() : "") + ")";
+        }
+    }
+
+    record SortKey(int colIndex, boolean ascending) {}
+}

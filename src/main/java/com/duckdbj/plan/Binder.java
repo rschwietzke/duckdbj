@@ -1,0 +1,672 @@
+package com.duckdbj.plan;
+
+import com.duckdbj.sql.Ast;
+import com.duckdbj.storage.Catalog;
+import com.duckdbj.storage.Table;
+import com.duckdbj.storage.TableSchema;
+import com.duckdbj.types.DataType;
+import com.duckdbj.types.DateUtil;
+import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+/**
+ * Binds parsed SQL AST against Catalog schemas into a typed LogicalPlan.
+ * Supports base tables, aliases, derived subqueries, GROUP BY (including select aliases),
+ * HAVING, ORDER BY (including select aliases), aggregates, and implicit numeric promotions.
+ */
+public final class Binder {
+    private final Catalog catalog;
+
+    public Binder(Catalog catalog) {
+        this.catalog = catalog;
+    }
+
+    private record ScopeCol(String qualifier, String name, DataType type, int index) {}
+
+    private static final class Scope {
+        final List<ScopeCol> cols = new ArrayList<>();
+        final Map<String, Ast.Expr> selectAliases = new HashMap<>();
+
+        void add(String qualifier, String name, DataType type) {
+            cols.add(new ScopeCol(qualifier.toLowerCase(Locale.ROOT), name.toLowerCase(Locale.ROOT), type, cols.size()));
+        }
+
+        void addAll(Scope other) {
+            for (ScopeCol c : other.cols) {
+                cols.add(new ScopeCol(c.qualifier, c.name, c.type, cols.size()));
+            }
+        }
+
+        BoundExpr.ColRef resolve(String qualifier, String name) {
+            String q = qualifier != null ? qualifier.toLowerCase(Locale.ROOT) : null;
+            String n = name.toLowerCase(Locale.ROOT);
+            BoundExpr.ColRef match = null;
+            for (ScopeCol c : cols) {
+                if (!c.name.equals(n)) continue;
+                if (q != null && !c.qualifier.equals(q)) continue;
+                if (match != null) {
+                    throw new IllegalArgumentException("Ambiguous column reference: " + (qualifier != null ? qualifier + "." : "") + name);
+                }
+                match = new BoundExpr.ColRef(c.index, c.qualifier.isEmpty() ? c.name : c.qualifier + "." + c.name, c.type);
+            }
+            if (match == null) {
+                throw new IllegalArgumentException("Column not found: " + (qualifier != null ? qualifier + "." : "") + name);
+            }
+            return match;
+        }
+
+        String[] names() {
+            String[] out = new String[cols.size()];
+            for (int i = 0; i < cols.size(); i++) {
+                ScopeCol c = cols.get(i);
+                out[i] = c.qualifier.isEmpty() ? c.name : c.qualifier + "." + c.name;
+            }
+            return out;
+        }
+
+        DataType[] types() {
+            DataType[] out = new DataType[cols.size()];
+            for (int i = 0; i < cols.size(); i++) {
+                out[i] = cols.get(i).type;
+            }
+            return out;
+        }
+    }
+
+    public LogicalPlan bind(Ast.SelectStmt stmt) {
+        if (stmt.from().isEmpty()) {
+            throw new IllegalArgumentException("SELECT without FROM is not yet supported");
+        }
+
+        // 1. Bind FROM items into a left-deep join tree (optimizer will reorder!)
+        Scope fromScope = new Scope();
+        LogicalPlan plan = null;
+        List<BoundExpr> joinFilters = new ArrayList<>();
+
+        for (Ast.TableRef ref : stmt.from()) {
+            BoundFrom bf = bindTableRef(ref);
+            int leftCount = fromScope.cols.size();
+            if (plan == null) {
+                plan = bf.plan;
+                fromScope.addAll(bf.scope);
+            } else {
+                fromScope.addAll(bf.scope);
+                String[] names = concat(plan.outputNames(), bf.plan.outputNames());
+                DataType[] types = concat(plan.outputTypes(), bf.plan.outputTypes());
+                plan = new LogicalPlan.HashJoin(plan, bf.plan, new int[0], new int[0], null,
+                        names, types, plan.estimatedRows() * bf.plan.estimatedRows());
+            }
+            if (bf.extraFilters != null && !bf.extraFilters.isEmpty()) {
+                int[] shift = new int[bf.scope.cols.size()];
+                for (int i = 0; i < shift.length; i++) shift[i] = leftCount + i;
+                for (BoundExpr ef : bf.extraFilters) {
+                    joinFilters.add(leftCount == 0 ? ef : ef.remap(shift));
+                }
+            }
+        }
+
+        // Record SELECT aliases so GROUP BY / ORDER BY can resolve them
+        for (Ast.SelectItem item : stmt.selectItems()) {
+            if (item.alias() != null) {
+                fromScope.selectAliases.put(item.alias().toLowerCase(Locale.ROOT), item.expr());
+            }
+        }
+
+        // 2. Bind WHERE predicate + any ON conditions
+        BoundExpr whereExpr = null;
+        if (stmt.where() != null) {
+            whereExpr = bindExpr(stmt.where(), fromScope, null, false);
+        }
+        for (BoundExpr jf : joinFilters) {
+            whereExpr = whereExpr == null ? jf : new BoundExpr.Binary("AND", whereExpr, jf, DataType.BOOLEAN);
+        }
+        if (whereExpr != null) {
+            plan = new LogicalPlan.Filter(plan, whereExpr, Math.max(1.0, plan.estimatedRows() * 0.25));
+        }
+
+        // 3. Determine whether this query has aggregation
+        boolean hasAgg = !stmt.groupBy().isEmpty() || stmt.having() != null;
+        if (!hasAgg) {
+            for (Ast.SelectItem item : stmt.selectItems()) {
+                if (containsAgg(item.expr())) {
+                    hasAgg = true;
+                    break;
+                }
+            }
+        }
+
+        // Expand SELECT *
+        List<Ast.SelectItem> expandedItems = new ArrayList<>();
+        for (Ast.SelectItem item : stmt.selectItems()) {
+            if (item.expr() instanceof Ast.StarRef star) {
+                for (ScopeCol c : fromScope.cols) {
+                    if (star.qualifier() == null || c.qualifier.equalsIgnoreCase(star.qualifier())) {
+                        expandedItems.add(new Ast.SelectItem(new Ast.ColRef(c.qualifier, c.name), c.name));
+                    }
+                }
+            } else {
+                expandedItems.add(item);
+            }
+        }
+
+        List<BoundExpr> projExprs = new ArrayList<>();
+        String[] projNames = new String[expandedItems.size()];
+        DataType[] projTypes = new DataType[expandedItems.size()];
+        Scope outScope = new Scope();
+
+        if (!hasAgg) {
+            for (int i = 0; i < expandedItems.size(); i++) {
+                Ast.SelectItem item = expandedItems.get(i);
+                BoundExpr e = bindExpr(item.expr(), fromScope, null, false);
+                String name = deriveOutputName(item, i);
+                projExprs.add(e);
+                projNames[i] = name;
+                projTypes[i] = e.type();
+                outScope.add("", name, e.type());
+            }
+            plan = new LogicalPlan.Project(plan, projExprs, projNames, projTypes, plan.estimatedRows());
+        } else {
+            // Collect group-by expressions and pre-compute them in a Project below Aggregate if any aren't plain ColRefs
+            List<BoundExpr> preProjExprs = new ArrayList<>();
+            List<String> preProjNames = new ArrayList<>();
+            List<DataType> preProjTypes = new ArrayList<>();
+            Map<String, Integer> preProjByExpr = new LinkedHashMap<>();
+
+            // Add all existing input columns first so aggregate args can reference them cleanly
+            for (int i = 0; i < fromScope.cols.size(); i++) {
+                ScopeCol c = fromScope.cols.get(i);
+                String colLabel = c.qualifier.isEmpty() ? c.name : c.qualifier + "." + c.name;
+                preProjExprs.add(new BoundExpr.ColRef(i, colLabel, c.type));
+                preProjNames.add(colLabel);
+                preProjTypes.add(c.type);
+            }
+
+            List<Integer> groupKeyColsList = new ArrayList<>();
+            List<String> groupKeyNames = new ArrayList<>();
+            List<DataType> groupKeyTypes = new ArrayList<>();
+            Map<String, Integer> groupExprToOutIdx = new HashMap<>();
+
+            for (Ast.Expr gbAst : stmt.groupBy()) {
+                // Allow GROUP BY referencing SELECT alias
+                Ast.Expr resolvedAst = gbAst;
+                if (gbAst instanceof Ast.ColRef cr && cr.qualifier() == null) {
+                    Ast.Expr aliased = fromScope.selectAliases.get(cr.column().toLowerCase(Locale.ROOT));
+                    if (aliased != null && !containsAgg(aliased)) {
+                        resolvedAst = aliased;
+                    }
+                }
+                BoundExpr gb = bindExpr(resolvedAst, fromScope, null, false);
+                int colIdx;
+                String keyName = (gbAst instanceof Ast.ColRef cr) ? cr.column() : gb.pretty();
+                if (gb instanceof BoundExpr.ColRef cr) {
+                    colIdx = cr.index();
+                } else {
+                    String sig = gb.pretty();
+                    Integer existing = preProjByExpr.get(sig);
+                    if (existing != null) {
+                        colIdx = existing;
+                    } else {
+                        colIdx = preProjExprs.size();
+                        preProjExprs.add(gb);
+                        preProjNames.add(keyName);
+                        preProjTypes.add(gb.type());
+                        preProjByExpr.put(sig, colIdx);
+                    }
+                }
+                int outIdx = groupKeyColsList.size();
+                groupKeyColsList.add(colIdx);
+                groupKeyNames.add(keyName);
+                groupKeyTypes.add(gb.type());
+                groupExprToOutIdx.put(gb.pretty().toLowerCase(Locale.ROOT), outIdx);
+                if (gbAst instanceof Ast.ColRef cr) {
+                    groupExprToOutIdx.put(cr.column().toLowerCase(Locale.ROOT), outIdx);
+                }
+            }
+
+            // Collect aggregates from SELECT and HAVING
+            List<BoundExpr.AggSpec> aggs = new ArrayList<>();
+            Map<String, Integer> aggDedupe = new HashMap<>();
+            AggCollector collector = new AggCollector(fromScope, preProjExprs, preProjNames, preProjTypes, preProjByExpr,
+                    aggs, aggDedupe, groupExprToOutIdx, groupKeyColsList.size());
+
+            // Map select items through collector
+            for (int i = 0; i < expandedItems.size(); i++) {
+                Ast.SelectItem item = expandedItems.get(i);
+                BoundExpr e = bindPostAggExpr(item.expr(), collector);
+                String name = deriveOutputName(item, i);
+                projExprs.add(e);
+                projNames[i] = name;
+                projTypes[i] = e.type();
+                outScope.add("", name, e.type());
+            }
+
+            BoundExpr havingExpr = null;
+            if (stmt.having() != null) {
+                havingExpr = bindPostAggExpr(stmt.having(), collector);
+            }
+
+            // Emit pre-projection if we added computed group-by or agg-arg expressions
+            if (preProjExprs.size() > fromScope.cols.size()) {
+                plan = new LogicalPlan.Project(plan, preProjExprs,
+                        preProjNames.toArray(new String[0]),
+                        preProjTypes.toArray(new DataType[0]),
+                        plan.estimatedRows());
+            }
+
+            // Emit Aggregate
+            int gCount = groupKeyColsList.size();
+            int aCount = aggs.size();
+            int[] groupKeyCols = groupKeyColsList.stream().mapToInt(Integer::intValue).toArray();
+            String[] aggOutNames = new String[gCount + aCount];
+            DataType[] aggOutTypes = new DataType[gCount + aCount];
+            for (int i = 0; i < gCount; i++) {
+                aggOutNames[i] = groupKeyNames.get(i);
+                aggOutTypes[i] = groupKeyTypes.get(i);
+            }
+            for (int i = 0; i < aCount; i++) {
+                aggOutNames[gCount + i] = aggs.get(i).label();
+                aggOutTypes[gCount + i] = aggs.get(i).outputType();
+            }
+            double estGroups = gCount == 0 ? 1.0 : Math.min(plan.estimatedRows(), Math.max(10.0, plan.estimatedRows() * 0.1));
+            plan = new LogicalPlan.Aggregate(plan, groupKeyCols, aggs, aggOutNames, aggOutTypes, estGroups);
+
+            if (havingExpr != null) {
+                plan = new LogicalPlan.Filter(plan, havingExpr, Math.max(1.0, plan.estimatedRows() * 0.5));
+            }
+
+            plan = new LogicalPlan.Project(plan, projExprs, projNames, projTypes, plan.estimatedRows());
+        }
+
+        // 4. Bind ORDER BY (resolving against SELECT output aliases first, or matching expression)
+        if (!stmt.orderBy().isEmpty()) {
+            List<BoundExpr.SortKey> sortKeys = new ArrayList<>();
+            for (Ast.OrderItem oi : stmt.orderBy()) {
+                int colIdx = resolveSortKey(oi.expr(), projNames, expandedItems, fromScope);
+                if (colIdx < 0) {
+                    throw new IllegalArgumentException("ORDER BY expression not found in SELECT output: " + oi.expr());
+                }
+                sortKeys.add(new BoundExpr.SortKey(colIdx, oi.ascending()));
+            }
+            plan = new LogicalPlan.Sort(plan, sortKeys);
+        }
+
+        // 5. Bind LIMIT
+        if (stmt.limit() != null) {
+            plan = new LogicalPlan.Limit(plan, stmt.limit());
+        }
+
+        return plan;
+    }
+
+    private int resolveSortKey(Ast.Expr expr, String[] projNames, List<Ast.SelectItem> selectItems, Scope fromScope) {
+        if (expr instanceof Ast.IntLit il) {
+            int pos = il.value() - 1;
+            if (pos >= 0 && pos < projNames.length) return pos;
+        }
+        if (expr instanceof Ast.ColRef cr) {
+            String target = cr.column().toLowerCase(Locale.ROOT);
+            for (int i = 0; i < projNames.length; i++) {
+                if (projNames[i].equalsIgnoreCase(target)) {
+                    return i;
+                }
+            }
+            for (int i = 0; i < selectItems.size(); i++) {
+                Ast.Expr se = selectItems.get(i).expr();
+                if (se instanceof Ast.ColRef scr && scr.column().equalsIgnoreCase(target)) {
+                    if (cr.qualifier() == null || scr.qualifier() == null || cr.qualifier().equalsIgnoreCase(scr.qualifier())) {
+                        return i;
+                    }
+                }
+            }
+        }
+        return -1;
+    }
+
+    private record BoundFrom(LogicalPlan plan, Scope scope, List<BoundExpr> extraFilters) {}
+
+    private BoundFrom bindTableRef(Ast.TableRef ref) {
+        return switch (ref) {
+            case Ast.BaseTableRef bt -> {
+                Table t = catalog.require(bt.tableName());
+                TableSchema ts = t.schema;
+                int n = ts.columnCount();
+                int[] projCols = new int[n];
+                String[] outNames = new String[n];
+                DataType[] outTypes = new DataType[n];
+                Scope s = new Scope();
+                String alias = bt.alias() != null ? bt.alias() : bt.tableName();
+                for (int i = 0; i < n; i++) {
+                    projCols[i] = i;
+                    outNames[i] = alias + "." + ts.name(i);
+                    outTypes[i] = ts.type(i);
+                    s.add(alias, ts.name(i), ts.type(i));
+                }
+                LogicalPlan scan = new LogicalPlan.Scan(t, alias, projCols, List.of(), outNames, outTypes, t.rowCount());
+                yield new BoundFrom(scan, s, List.of());
+            }
+            case Ast.DerivedTableRef dt -> {
+                LogicalPlan sub = bind(dt.subquery());
+                Scope s = new Scope();
+                String alias = dt.alias() != null ? dt.alias() : "_sub";
+                String[] oldNames = sub.outputNames();
+                DataType[] types = sub.outputTypes();
+                String[] newNames = new String[oldNames.length];
+                for (int i = 0; i < oldNames.length; i++) {
+                    s.add(alias, oldNames[i], types[i]);
+                    newNames[i] = alias + "." + oldNames[i];
+                }
+                // Wrap with a renaming project so column names carry the derived table alias
+                List<BoundExpr> pass = new ArrayList<>();
+                for (int i = 0; i < oldNames.length; i++) {
+                    pass.add(new BoundExpr.ColRef(i, newNames[i], types[i]));
+                }
+                LogicalPlan wrapped = new LogicalPlan.Project(sub, pass, newNames, types, sub.estimatedRows());
+                yield new BoundFrom(wrapped, s, List.of());
+            }
+            case Ast.JoinRef jr -> {
+                BoundFrom left = bindTableRef(jr.left());
+                BoundFrom right = bindTableRef(jr.right());
+                Scope combined = new Scope();
+                combined.addAll(left.scope);
+                combined.addAll(right.scope);
+                List<BoundExpr> filters = new ArrayList<>();
+                filters.addAll(left.extraFilters);
+                filters.addAll(right.extraFilters);
+                if (jr.onCondition() != null) {
+                    filters.add(bindExpr(jr.onCondition(), combined, null, false));
+                }
+                String[] names = concat(left.plan.outputNames(), right.plan.outputNames());
+                DataType[] types = concat(left.plan.outputTypes(), right.plan.outputTypes());
+                LogicalPlan j = new LogicalPlan.HashJoin(left.plan, right.plan, new int[0], new int[0], null,
+                        names, types, left.plan.estimatedRows() * right.plan.estimatedRows());
+                yield new BoundFrom(j, combined, filters);
+            }
+        };
+    }
+
+    private final class AggCollector {
+        final Scope fromScope;
+        final List<BoundExpr> preProjExprs;
+        final List<String> preProjNames;
+        final List<DataType> preProjTypes;
+        final Map<String, Integer> preProjByExpr;
+        final List<BoundExpr.AggSpec> aggs;
+        final Map<String, Integer> aggDedupe;
+        final Map<String, Integer> groupExprToOutIdx;
+        final int groupCount;
+
+        AggCollector(Scope fromScope, List<BoundExpr> preProjExprs, List<String> preProjNames,
+                     List<DataType> preProjTypes, Map<String, Integer> preProjByExpr,
+                     List<BoundExpr.AggSpec> aggs, Map<String, Integer> aggDedupe,
+                     Map<String, Integer> groupExprToOutIdx, int groupCount) {
+            this.fromScope = fromScope;
+            this.preProjExprs = preProjExprs;
+            this.preProjNames = preProjNames;
+            this.preProjTypes = preProjTypes;
+            this.preProjByExpr = preProjByExpr;
+            this.aggs = aggs;
+            this.aggDedupe = aggDedupe;
+            this.groupExprToOutIdx = groupExprToOutIdx;
+            this.groupCount = groupCount;
+        }
+
+        int addOrGetAgg(BoundExpr.AggSpec.AggFunc func, BoundExpr arg, DataType outType, String label) {
+            String key = func + "(" + (arg == null ? "*" : arg.pretty()) + ")";
+            Integer existing = aggDedupe.get(key);
+            if (existing != null) {
+                return groupCount + existing;
+            }
+            BoundExpr argRef = arg;
+            if (arg != null && !(arg instanceof BoundExpr.ColRef)) {
+                String sig = arg.pretty();
+                Integer pIdx = preProjByExpr.get(sig);
+                if (pIdx == null) {
+                    pIdx = preProjExprs.size();
+                    preProjExprs.add(arg);
+                    preProjNames.add("_agg_arg_" + pIdx);
+                    preProjTypes.add(arg.type());
+                    preProjByExpr.put(sig, pIdx);
+                }
+                argRef = new BoundExpr.ColRef(pIdx, preProjNames.get(pIdx), arg.type());
+            }
+            int idx = aggs.size();
+            aggs.add(new BoundExpr.AggSpec(func, argRef, outType, label));
+            aggDedupe.put(key, idx);
+            return groupCount + idx;
+        }
+    }
+
+    private BoundExpr bindPostAggExpr(Ast.Expr expr, AggCollector c) {
+        if (expr instanceof Ast.FuncCall fc && isAggFunc(fc.name())) {
+            String fn = fc.name();
+            if (fn.equals("COUNT") && fc.isStar()) {
+                int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.COUNT_STAR, null, DataType.BIGINT, "count_star()");
+                return new BoundExpr.AggRef(outIdx, "count_star()", DataType.BIGINT);
+            }
+            if (fc.args().size() != 1) {
+                throw new IllegalArgumentException(fn + " expects 1 argument");
+            }
+            BoundExpr arg = bindExpr(fc.args().get(0), c.fromScope, null, false);
+            return switch (fn) {
+                case "SUM" -> {
+                    DataType outType = arg.type() == DataType.DOUBLE ? DataType.DOUBLE : DataType.BIGINT;
+                    String lbl = "sum(" + arg.pretty() + ")";
+                    int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.SUM, arg, outType, lbl);
+                    yield new BoundExpr.AggRef(outIdx, lbl, outType);
+                }
+                case "AVG" -> {
+                    String lbl = "avg(" + arg.pretty() + ")";
+                    int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.AVG, arg, DataType.DOUBLE, lbl);
+                    yield new BoundExpr.AggRef(outIdx, lbl, DataType.DOUBLE);
+                }
+                case "COUNT" -> {
+                    String lbl = "count(" + arg.pretty() + ")";
+                    int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.COUNT, arg, DataType.BIGINT, lbl);
+                    yield new BoundExpr.AggRef(outIdx, lbl, DataType.BIGINT);
+                }
+                case "MIN" -> {
+                    String lbl = "min(" + arg.pretty() + ")";
+                    int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.MIN, arg, arg.type(), lbl);
+                    yield new BoundExpr.AggRef(outIdx, lbl, arg.type());
+                }
+                case "MAX" -> {
+                    String lbl = "max(" + arg.pretty() + ")";
+                    int outIdx = c.addOrGetAgg(BoundExpr.AggSpec.AggFunc.MAX, arg, arg.type(), lbl);
+                    yield new BoundExpr.AggRef(outIdx, lbl, arg.type());
+                }
+                default -> throw new IllegalArgumentException("Unsupported aggregate: " + fn);
+            };
+        }
+
+        // Check if expression itself matches a group-by key!
+        if (!containsAgg(expr)) {
+            BoundExpr bound = bindExpr(expr, c.fromScope, null, false);
+            Integer gIdx = c.groupExprToOutIdx.get(bound.pretty().toLowerCase(Locale.ROOT));
+            if (gIdx != null) {
+                return new BoundExpr.ColRef(gIdx, bound.pretty(), bound.type());
+            }
+            if (expr instanceof Ast.ColRef cr) {
+                gIdx = c.groupExprToOutIdx.get(cr.column().toLowerCase(Locale.ROOT));
+                if (gIdx != null) {
+                    return new BoundExpr.ColRef(gIdx, cr.column(), bound.type());
+                }
+            }
+            throw new IllegalArgumentException("Expression must appear in GROUP BY or be aggregated: " + bound.pretty());
+        }
+
+        return switch (expr) {
+            case Ast.UnaryExpr u -> {
+                BoundExpr op = bindPostAggExpr(u.operand(), c);
+                yield new BoundExpr.Unary(u.op(), op, u.op().equals("NOT") ? DataType.BOOLEAN : op.type());
+            }
+            case Ast.BinaryExpr b -> {
+                BoundExpr l = bindPostAggExpr(b.left(), c);
+                BoundExpr r = bindPostAggExpr(b.right(), c);
+                yield makeBinary(b.op(), l, r);
+            }
+            case Ast.CastExpr ce -> new BoundExpr.Cast(bindPostAggExpr(ce.expr(), c), ce.targetType());
+            default -> throw new IllegalArgumentException("Unsupported post-aggregate expression: " + expr);
+        };
+    }
+
+    private BoundExpr bindExpr(Ast.Expr expr, Scope scope, AggCollector ignored, boolean allowAgg) {
+        return switch (expr) {
+            case Ast.IntLit i -> BoundExpr.Const.ofInt(i.value());
+            case Ast.LongLit l -> BoundExpr.Const.ofLong(l.value());
+            case Ast.DoubleLit d -> BoundExpr.Const.ofDouble(d.value());
+            case Ast.StringLit s -> BoundExpr.Const.ofString(s.value());
+            case Ast.BoolLit b -> BoundExpr.Const.ofBool(b.value());
+            case Ast.DateLit d -> BoundExpr.Const.ofDate(d.epochDays());
+            case Ast.IntervalLit iv -> BoundExpr.Const.ofInterval(iv.amount(), iv.unit());
+            case Ast.NullLit n -> BoundExpr.Const.ofNull(DataType.DOUBLE);
+            case Ast.ColRef cr -> scope.resolve(cr.qualifier(), cr.column());
+            case Ast.UnaryExpr u -> {
+                BoundExpr op = bindExpr(u.operand(), scope, ignored, allowAgg);
+                DataType t = u.op().equals("NOT") ? DataType.BOOLEAN : op.type();
+                yield new BoundExpr.Unary(u.op(), op, t);
+            }
+            case Ast.BinaryExpr b -> {
+                // Special case: DATE +/- INTERVAL constant folding directly in Binder
+                if ((b.op().equals("+") || b.op().equals("-")) && b.left() instanceof Ast.DateLit dl && b.right() instanceof Ast.IntervalLit iv) {
+                    int sign = b.op().equals("+") ? 1 : -1;
+                    int amt = sign * iv.amount();
+                    int res = switch (iv.unit()) {
+                        case "DAY" -> DateUtil.addDays(dl.epochDays(), amt);
+                        case "MONTH" -> DateUtil.addMonths(dl.epochDays(), amt);
+                        case "YEAR" -> DateUtil.addYears(dl.epochDays(), amt);
+                        default -> throw new IllegalArgumentException("Unsupported interval unit: " + iv.unit());
+                    };
+                    yield BoundExpr.Const.ofDate(res);
+                }
+                BoundExpr l = bindExpr(b.left(), scope, ignored, allowAgg);
+                BoundExpr r = bindExpr(b.right(), scope, ignored, allowAgg);
+                yield makeBinary(b.op(), l, r);
+            }
+            case Ast.BetweenExpr bt -> {
+                BoundExpr e = bindExpr(bt.expr(), scope, ignored, allowAgg);
+                BoundExpr lo = bindExpr(bt.low(), scope, ignored, allowAgg);
+                BoundExpr hi = bindExpr(bt.high(), scope, ignored, allowAgg);
+                yield new BoundExpr.Between(e, lo, hi, bt.negated());
+            }
+            case Ast.LikeExpr lk -> {
+                BoundExpr e = bindExpr(lk.expr(), scope, ignored, allowAgg);
+                yield BoundExpr.Like.create(e, lk.pattern(), lk.negated());
+            }
+            case Ast.InListExpr in -> {
+                BoundExpr e = bindExpr(in.expr(), scope, ignored, allowAgg);
+                List<BoundExpr> vals = new ArrayList<>();
+                for (Ast.Expr v : in.values()) {
+                    vals.add(bindExpr(v, scope, ignored, allowAgg));
+                }
+                yield new BoundExpr.InList(e, vals, in.negated());
+            }
+            case Ast.IsNullExpr isn -> new BoundExpr.IsNull(bindExpr(isn.expr(), scope, ignored, allowAgg), isn.negated());
+            case Ast.ExtractExpr ex -> new BoundExpr.Extract(ex.field(), bindExpr(ex.expr(), scope, ignored, allowAgg));
+            case Ast.CastExpr ce -> new BoundExpr.Cast(bindExpr(ce.expr(), scope, ignored, allowAgg), ce.targetType());
+            case Ast.CaseExpr ce -> {
+                List<BoundExpr.CaseBranch> branches = new ArrayList<>();
+                DataType resType = null;
+                for (Ast.CaseWhen cw : ce.branches()) {
+                    BoundExpr cond = bindExpr(cw.condition(), scope, ignored, allowAgg);
+                    BoundExpr res = bindExpr(cw.result(), scope, ignored, allowAgg);
+                    resType = resType == null ? res.type() : DataType.commonNumericType(resType, res.type());
+                    branches.add(new BoundExpr.CaseBranch(cond, res));
+                }
+                BoundExpr el = ce.elseExpr() != null ? bindExpr(ce.elseExpr(), scope, ignored, allowAgg) : null;
+                if (el != null && resType != null && el.type().isNumeric() && resType.isNumeric()) {
+                    resType = DataType.commonNumericType(resType, el.type());
+                }
+                yield new BoundExpr.Case(branches, el, resType != null ? resType : DataType.DOUBLE);
+            }
+            default -> throw new IllegalArgumentException("Unsupported expression in Binder: " + expr);
+        };
+    }
+
+    private BoundExpr makeBinary(String op, BoundExpr l, BoundExpr r) {
+        return switch (op) {
+            case "AND", "OR" -> new BoundExpr.Binary(op, l, r, DataType.BOOLEAN);
+            case "=", "<>", "<", "<=", ">", ">=" -> {
+                // Promote numeric constants if needed for exact comparisons
+                if (l.type().isNumeric() && r.type().isNumeric() && l.type() != r.type()) {
+                    DataType common = DataType.commonNumericType(l.type(), r.type());
+                    l = castIfConst(l, common);
+                    r = castIfConst(r, common);
+                }
+                yield new BoundExpr.Binary(op, l, r, DataType.BOOLEAN);
+            }
+            case "+", "-", "*", "/" -> {
+                if (l.type() == DataType.VARCHAR || r.type() == DataType.VARCHAR) {
+                    throw new IllegalArgumentException("Cannot apply " + op + " to VARCHAR");
+                }
+                DataType outType = DataType.commonNumericType(l.type(), r.type());
+                if (op.equals("/") && outType != DataType.DOUBLE) {
+                    outType = DataType.DOUBLE;
+                }
+                l = castIfConst(l, outType);
+                r = castIfConst(r, outType);
+                yield new BoundExpr.Binary(op, l, r, outType);
+            }
+            default -> throw new IllegalArgumentException("Unknown binary op: " + op);
+        };
+    }
+
+    private BoundExpr castIfConst(BoundExpr e, DataType target) {
+        if (e.type() == target) return e;
+        if (e instanceof BoundExpr.Const c && !c.isNull() && c.type().isNumeric() && target.isNumeric()) {
+            return switch (target) {
+                case DOUBLE -> BoundExpr.Const.ofDouble(c.asDouble());
+                case BIGINT -> BoundExpr.Const.ofLong(c.asLong());
+                case INTEGER -> BoundExpr.Const.ofInt(c.asInt());
+                default -> e;
+            };
+        }
+        return new BoundExpr.Cast(e, target);
+    }
+
+    private boolean isAggFunc(String name) {
+        return switch (name) {
+            case "SUM", "AVG", "COUNT", "MIN", "MAX" -> true;
+            default -> false;
+        };
+    }
+
+    private boolean containsAgg(Ast.Expr expr) {
+        return switch (expr) {
+            case Ast.FuncCall fc -> isAggFunc(fc.name()) || fc.args().stream().anyMatch(this::containsAgg);
+            case Ast.UnaryExpr u -> containsAgg(u.operand());
+            case Ast.BinaryExpr b -> containsAgg(b.left()) || containsAgg(b.right());
+            case Ast.BetweenExpr bt -> containsAgg(bt.expr()) || containsAgg(bt.low()) || containsAgg(bt.high());
+            case Ast.CastExpr ce -> containsAgg(ce.expr());
+            case Ast.ExtractExpr ex -> containsAgg(ex.expr());
+            case Ast.CaseExpr ce -> ce.branches().stream().anyMatch(b -> containsAgg(b.condition()) || containsAgg(b.result()))
+                    || (ce.elseExpr() != null && containsAgg(ce.elseExpr()));
+            default -> false;
+        };
+    }
+
+    private String deriveOutputName(Ast.SelectItem item, int idx) {
+        if (item.alias() != null) return item.alias();
+        if (item.expr() instanceof Ast.ColRef cr) return cr.column();
+        if (item.expr() instanceof Ast.FuncCall fc) return fc.name().toLowerCase(Locale.ROOT) + "_" + idx;
+        return "col_" + idx;
+    }
+
+    private static String[] concat(String[] a, String[] b) {
+        String[] out = new String[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+
+    private static DataType[] concat(DataType[] a, DataType[] b) {
+        DataType[] out = new DataType[a.length + b.length];
+        System.arraycopy(a, 0, out, 0, a.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
+    }
+}

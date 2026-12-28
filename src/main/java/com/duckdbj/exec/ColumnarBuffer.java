@@ -1,0 +1,337 @@
+package com.duckdbj.exec;
+
+import com.duckdbj.types.DataType;
+import com.duckdbj.types.DateUtil;
+import com.duckdbj.vector.BooleanColumnVector;
+import com.duckdbj.vector.ColumnVector;
+import com.duckdbj.vector.DataChunk;
+import com.duckdbj.vector.DoubleColumnVector;
+import com.duckdbj.vector.IntColumnVector;
+import com.duckdbj.vector.LongColumnVector;
+import com.duckdbj.vector.SelectionVector;
+import com.duckdbj.vector.StringColumnVector;
+import com.duckdbj.vector.VectorConstants;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+
+/**
+ * Growable Structure-of-Arrays (SoA) columnar buffer for materializing intermediate
+ * pipeline results (HashJoin build payloads, Sort buffers, QueryResults) with zero boxing.
+ */
+public final class ColumnarBuffer {
+    public final DataType[] types;
+    public final int[][] intCols;
+    public final long[][] longCols;
+    public final double[][] doubleCols;
+    public final byte[][] boolCols;
+    public final byte[][] strBytes;
+    public final int[][] strOffsets;
+    public final int[][] strLengths;
+    public final int[] strBytesUsed;
+    public final long[][] nullBits; // null per col if all valid
+    public int rowCount;
+    private int capacity;
+
+    public ColumnarBuffer(DataType[] types, int initialCapacity) {
+        this.types = types;
+        int n = types.length;
+        this.capacity = Math.max(16, initialCapacity);
+        this.intCols = new int[n][];
+        this.longCols = new long[n][];
+        this.doubleCols = new double[n][];
+        this.boolCols = new byte[n][];
+        this.strBytes = new byte[n][];
+        this.strOffsets = new int[n][];
+        this.strLengths = new int[n][];
+        this.strBytesUsed = new int[n];
+        this.nullBits = new long[n][];
+        for (int i = 0; i < n; i++) {
+            switch (types[i]) {
+                case INTEGER, DATE -> intCols[i] = new int[capacity];
+                case BIGINT -> longCols[i] = new long[capacity];
+                case DOUBLE -> doubleCols[i] = new double[capacity];
+                case BOOLEAN -> boolCols[i] = new byte[capacity];
+                case VARCHAR -> {
+                    strOffsets[i] = new int[capacity];
+                    strLengths[i] = new int[capacity];
+                    strBytes[i] = new byte[Math.max(64, capacity * 12)];
+                }
+            }
+        }
+    }
+
+    public ColumnarBuffer(DataType[] types) {
+        this(types, 1024);
+    }
+
+    public void ensureCapacity(int needed) {
+        if (needed <= capacity) return;
+        int newCap = Math.max(needed, capacity * 2);
+        for (int i = 0; i < types.length; i++) {
+            switch (types[i]) {
+                case INTEGER, DATE -> intCols[i] = Arrays.copyOf(intCols[i], newCap);
+                case BIGINT -> longCols[i] = Arrays.copyOf(longCols[i], newCap);
+                case DOUBLE -> doubleCols[i] = Arrays.copyOf(doubleCols[i], newCap);
+                case BOOLEAN -> boolCols[i] = Arrays.copyOf(boolCols[i], newCap);
+                case VARCHAR -> {
+                    strOffsets[i] = Arrays.copyOf(strOffsets[i], newCap);
+                    strLengths[i] = Arrays.copyOf(strLengths[i], newCap);
+                }
+            }
+            if (nullBits[i] != null) {
+                int oldLen = nullBits[i].length;
+                int newWords = (newCap + 63) >>> 6;
+                if (newWords > oldLen) {
+                    nullBits[i] = Arrays.copyOf(nullBits[i], newWords);
+                    Arrays.fill(nullBits[i], oldLen, newWords, -1L);
+                }
+            }
+        }
+        capacity = newCap;
+    }
+
+    public void setNull(int col, int row) {
+        if (nullBits[col] == null) {
+            int words = (capacity + 63) >>> 6;
+            nullBits[col] = new long[words];
+            Arrays.fill(nullBits[col], -1L);
+        }
+        nullBits[col][row >>> 6] &= ~(1L << (row & 63));
+    }
+
+    public boolean isValid(int col, int row) {
+        long[] nb = nullBits[col];
+        return nb == null || (nb[row >>> 6] & (1L << (row & 63))) != 0;
+    }
+
+    public void appendChunk(DataChunk chunk) {
+        int n = chunk.size();
+        if (n == 0) return;
+        int base = rowCount;
+        ensureCapacity(base + n);
+        SelectionVector sel = chunk.sel;
+        int[] idx = sel != null ? sel.indices : null;
+
+        for (int c = 0; c < types.length; c++) {
+            ColumnVector v = chunk.vectors[c];
+            boolean allValid = v.validity.allValid;
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    int[] src = ((IntColumnVector) v).data;
+                    int[] dst = intCols[c];
+                    if (sel == null && allValid) {
+                        System.arraycopy(src, 0, dst, base, n);
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx != null ? idx[i] : i;
+                            dst[base + i] = src[r];
+                            if (!allValid && !v.validity.isValid(r)) setNull(c, base + i);
+                        }
+                    }
+                }
+                case BIGINT -> {
+                    long[] src = ((LongColumnVector) v).data;
+                    long[] dst = longCols[c];
+                    if (sel == null && allValid) {
+                        System.arraycopy(src, 0, dst, base, n);
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx != null ? idx[i] : i;
+                            dst[base + i] = src[r];
+                            if (!allValid && !v.validity.isValid(r)) setNull(c, base + i);
+                        }
+                    }
+                }
+                case DOUBLE -> {
+                    double[] src = ((DoubleColumnVector) v).data;
+                    double[] dst = doubleCols[c];
+                    if (sel == null && allValid) {
+                        System.arraycopy(src, 0, dst, base, n);
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx != null ? idx[i] : i;
+                            dst[base + i] = src[r];
+                            if (!allValid && !v.validity.isValid(r)) setNull(c, base + i);
+                        }
+                    }
+                }
+                case BOOLEAN -> {
+                    byte[] src = ((BooleanColumnVector) v).data;
+                    byte[] dst = boolCols[c];
+                    if (sel == null && allValid) {
+                        System.arraycopy(src, 0, dst, base, n);
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx != null ? idx[i] : i;
+                            dst[base + i] = src[r];
+                            if (!allValid && !v.validity.isValid(r)) setNull(c, base + i);
+                        }
+                    }
+                }
+                case VARCHAR -> {
+                    StringColumnVector sv = (StringColumnVector) v;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        if (!allValid && !sv.validity.isValid(r)) {
+                            setNull(c, base + i);
+                            strOffsets[c][base + i] = strBytesUsed[c];
+                            strLengths[c][base + i] = 0;
+                        } else {
+                            byte[] srcB = sv.getBytesRef(r);
+                            int off = sv.getOffset(r);
+                            int len = sv.getLength(r);
+                            appendStringRaw(c, base + i, srcB, off, len);
+                        }
+                    }
+                }
+            }
+        }
+        rowCount = base + n;
+    }
+
+    public void appendStringRaw(int col, int row, byte[] src, int off, int len) {
+        int pos = strBytesUsed[col];
+        byte[] buf = strBytes[col];
+        if (pos + len > buf.length) {
+            buf = Arrays.copyOf(buf, Math.max(pos + len, buf.length * 2));
+            strBytes[col] = buf;
+        }
+        System.arraycopy(src, off, buf, pos, len);
+        strOffsets[col][row] = pos;
+        strLengths[col][row] = len;
+        strBytesUsed[col] = pos + len;
+    }
+
+    public void appendFrom(ColumnarBuffer other) {
+        int n = other.rowCount;
+        if (n == 0) return;
+        int base = rowCount;
+        ensureCapacity(base + n);
+        for (int c = 0; c < types.length; c++) {
+            switch (types[c]) {
+                case INTEGER, DATE -> System.arraycopy(other.intCols[c], 0, intCols[c], base, n);
+                case BIGINT -> System.arraycopy(other.longCols[c], 0, longCols[c], base, n);
+                case DOUBLE -> System.arraycopy(other.doubleCols[c], 0, doubleCols[c], base, n);
+                case BOOLEAN -> System.arraycopy(other.boolCols[c], 0, boolCols[c], base, n);
+                case VARCHAR -> {
+                    int ob = other.strBytesUsed[c];
+                    int pos = strBytesUsed[c];
+                    if (pos + ob > strBytes[c].length) {
+                        strBytes[c] = Arrays.copyOf(strBytes[c], Math.max(pos + ob, strBytes[c].length * 2));
+                    }
+                    System.arraycopy(other.strBytes[c], 0, strBytes[c], pos, ob);
+                    for (int i = 0; i < n; i++) {
+                        strOffsets[c][base + i] = other.strOffsets[c][i] + pos;
+                        strLengths[c][base + i] = other.strLengths[c][i];
+                    }
+                    strBytesUsed[c] = pos + ob;
+                }
+            }
+            if (other.nullBits[c] != null) {
+                for (int i = 0; i < n; i++) {
+                    if (!other.isValid(c, i)) setNull(c, base + i);
+                }
+            }
+        }
+        rowCount = base + n;
+    }
+
+    public void copyRowToVector(int col, int srcRow, ColumnVector dst, int dstRow) {
+        if (!isValid(col, srcRow)) {
+            dst.validity.setNull(dstRow, dst.capacity);
+            return;
+        }
+        switch (types[col]) {
+            case INTEGER, DATE -> ((IntColumnVector) dst).data[dstRow] = intCols[col][srcRow];
+            case BIGINT -> ((LongColumnVector) dst).data[dstRow] = longCols[col][srcRow];
+            case DOUBLE -> ((DoubleColumnVector) dst).data[dstRow] = doubleCols[col][srcRow];
+            case BOOLEAN -> ((BooleanColumnVector) dst).data[dstRow] = boolCols[col][srcRow];
+            case VARCHAR -> ((StringColumnVector) dst).setString(dstRow, strBytes[col], strOffsets[col][srcRow], strLengths[col][srcRow]);
+        }
+    }
+
+    public void copyRowFromChunk(DataChunk chunk, int srcRow, int dstRow) {
+        for (int c = 0; c < types.length; c++) {
+            ColumnVector v = chunk.vectors[c];
+            if (!v.validity.isValid(srcRow)) {
+                setNull(c, dstRow);
+                continue;
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> intCols[c][dstRow] = ((IntColumnVector) v).data[srcRow];
+                case BIGINT -> longCols[c][dstRow] = ((LongColumnVector) v).data[srcRow];
+                case DOUBLE -> doubleCols[c][dstRow] = ((DoubleColumnVector) v).data[srcRow];
+                case BOOLEAN -> boolCols[c][dstRow] = ((BooleanColumnVector) v).data[srcRow];
+                case VARCHAR -> {
+                    StringColumnVector sv = (StringColumnVector) v;
+                    appendStringRaw(c, dstRow, sv.getBytesRef(srcRow), sv.getOffset(srcRow), sv.getLength(srcRow));
+                }
+            }
+        }
+    }
+
+    public void emitToConsumer(PhysicalOperator.Consumer next) {
+        if (rowCount == 0) return;
+        DataChunk chunk = DataChunk.allocate(types, VectorConstants.STANDARD_VECTOR_SIZE);
+        for (int offset = 0; offset < rowCount; offset += VectorConstants.STANDARD_VECTOR_SIZE) {
+            int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, rowCount - offset);
+            chunk.reset();
+            chunk.count = len;
+            for (int c = 0; c < types.length; c++) {
+                switch (types[c]) {
+                    case INTEGER, DATE -> System.arraycopy(intCols[c], offset, ((IntColumnVector) chunk.vectors[c]).data, 0, len);
+                    case BIGINT -> System.arraycopy(longCols[c], offset, ((LongColumnVector) chunk.vectors[c]).data, 0, len);
+                    case DOUBLE -> System.arraycopy(doubleCols[c], offset, ((DoubleColumnVector) chunk.vectors[c]).data, 0, len);
+                    case BOOLEAN -> System.arraycopy(boolCols[c], offset, ((BooleanColumnVector) chunk.vectors[c]).data, 0, len);
+                    case VARCHAR -> {
+                        StringColumnVector sv = (StringColumnVector) chunk.vectors[c];
+                        for (int i = 0; i < len; i++) {
+                            if (!isValid(c, offset + i)) {
+                                sv.validity.setNull(i, sv.capacity);
+                            } else {
+                                sv.setString(i, strBytes[c], strOffsets[c][offset + i], strLengths[c][offset + i]);
+                            }
+                        }
+                    }
+                }
+                if (nullBits[c] != null) {
+                    for (int i = 0; i < len; i++) {
+                        if (!isValid(c, offset + i)) {
+                            chunk.vectors[c].validity.setNull(i, chunk.vectors[c].capacity);
+                        }
+                    }
+                }
+            }
+            next.accept(chunk);
+        }
+    }
+
+    public int compareRows(int col, int a, int b) {
+        boolean va = isValid(col, a);
+        boolean vb = isValid(col, b);
+        if (!va && !vb) return 0;
+        if (!va) return 1; // NULLS LAST
+        if (!vb) return -1;
+        return switch (types[col]) {
+            case INTEGER, DATE -> Integer.compare(intCols[col][a], intCols[col][b]);
+            case BIGINT -> Long.compare(longCols[col][a], longCols[col][b]);
+            case DOUBLE -> Double.compare(doubleCols[col][a], doubleCols[col][b]);
+            case BOOLEAN -> Byte.compare(boolCols[col][a], boolCols[col][b]);
+            case VARCHAR -> StringColumnVector.compareBytes(
+                    strBytes[col], strOffsets[col][a], strLengths[col][a],
+                    strBytes[col], strOffsets[col][b], strLengths[col][b]);
+        };
+    }
+
+    public Object getBoxed(int col, int row) {
+        if (!isValid(col, row)) return null;
+        return switch (types[col]) {
+            case INTEGER -> intCols[col][row];
+            case DATE -> DateUtil.formatDate(intCols[col][row]);
+            case BIGINT -> longCols[col][row];
+            case DOUBLE -> doubleCols[col][row];
+            case BOOLEAN -> boolCols[col][row] != 0;
+            case VARCHAR -> new String(strBytes[col], strOffsets[col][row], strLengths[col][row], StandardCharsets.UTF_8);
+        };
+    }
+}
