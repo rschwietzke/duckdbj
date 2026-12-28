@@ -145,6 +145,10 @@ public final class Table {
         }
 
         public RowGroup flushGroup() {
+            return flushGroup(true);
+        }
+
+        private RowGroup flushGroup(boolean prepareNext) {
             if (rowsInGroup == 0) return null;
             int cols = schema.columnCount();
             ColumnSegment[] segs = new ColumnSegment[cols];
@@ -153,13 +157,18 @@ public final class Table {
             }
             RowGroup rg = new RowGroup(segs, rowsInGroup);
             completed.add(rg);
-            resetBuilders(Math.min(rowGroupSize, 16_384));
+            if (prepareNext) {
+                resetBuilders(rowGroupSize);
+            } else {
+                builders = null;
+                rowsInGroup = 0;
+            }
             return rg;
         }
 
         public List<RowGroup> finishDetached() {
             if (rowsInGroup > 0) {
-                flushGroup();
+                flushGroup(false);
             }
             List<RowGroup> out = new ArrayList<>(completed);
             completed.clear();

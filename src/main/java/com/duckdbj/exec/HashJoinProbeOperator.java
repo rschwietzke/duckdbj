@@ -256,10 +256,25 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                                 }
                             }
                         }
+                    } else if (probeAllValid) {
+                        for (int i = 0; i < n; i++) {
+                            int pr = idx[i];
+                            int k = pk[pr];
+                            if (k >= min && k <= max) {
+                                int br = direct[k - min];
+                                if (br >= 0) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = pr;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        flushBatch(probe, next);
+                                    }
+                                }
+                            }
+                        }
                     } else {
                         for (int i = 0; i < n; i++) {
                             int pr = idx != null ? idx[i] : i;
-                            if (!probeAllValid && !probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
+                            if (!probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
                             int k = pk[pr];
                             if (k >= min && k <= max) {
                                 int br = direct[k - min];

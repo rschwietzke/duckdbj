@@ -39,7 +39,67 @@ public final class ColumnSegment {
     public final boolean isDictionaryEncoded;
     public final int[] dictCodes;
     public final byte[][] dictBytes;
-    private final Map<ByteKey, Integer> dictLookup;
+    private volatile Map<ByteKey, Integer> dictLookup;
+
+    public static final class DecodeScratch {
+        public int[] intBuf;
+        public long[] longBuf;
+        public double[] doubleBuf;
+        public byte[] boolBuf;
+        public byte[] strBytesBuf;
+        public int[] strOffsetsBuf;
+        public int[] strLengthsBuf;
+
+        public int[] ensureInt(int n) {
+            if (intBuf == null || intBuf.length < n) {
+                intBuf = new int[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return intBuf;
+        }
+
+        public long[] ensureLong(int n) {
+            if (longBuf == null || longBuf.length < n) {
+                longBuf = new long[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return longBuf;
+        }
+
+        public double[] ensureDouble(int n) {
+            if (doubleBuf == null || doubleBuf.length < n) {
+                doubleBuf = new double[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return doubleBuf;
+        }
+
+        public byte[] ensureBool(int n) {
+            if (boolBuf == null || boolBuf.length < n) {
+                boolBuf = new byte[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return boolBuf;
+        }
+
+        public byte[] ensureStrBytes(int n) {
+            if (strBytesBuf == null || strBytesBuf.length < n) {
+                int cur = strBytesBuf == null ? 65536 : strBytesBuf.length * 2;
+                strBytesBuf = new byte[Math.max(n, cur)];
+            }
+            return strBytesBuf;
+        }
+
+        public int[] ensureStrOffsets(int n) {
+            if (strOffsetsBuf == null || strOffsetsBuf.length < n) {
+                strOffsetsBuf = new int[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return strOffsetsBuf;
+        }
+
+        public int[] ensureStrLengths(int n) {
+            if (strLengthsBuf == null || strLengthsBuf.length < n) {
+                strLengthsBuf = new int[Math.max(n, com.duckdbj.vector.VectorConstants.ROW_GROUP_SIZE)];
+            }
+            return strLengthsBuf;
+        }
+    }
 
     public record ByteKey(byte[] bytes, int hash) {
         @Override
@@ -109,12 +169,51 @@ public final class ColumnSegment {
                 null, null, null, true, codes, dictBytes, lookup);
     }
 
+    public long estimatedBytes() {
+        long b = 96L + (nullBits != null ? 16L + (long) nullBits.length * 8L : 0L);
+        return b + switch (type) {
+            case INTEGER, DATE -> 16L + (long) rowCount * 4L;
+            case BIGINT -> 16L + (long) rowCount * 8L;
+            case DOUBLE -> 16L + (long) rowCount * 8L;
+            case BOOLEAN -> 16L + rowCount;
+            case VARCHAR -> {
+                if (isDictionaryEncoded) {
+                    long dBytes = 16L + (long) rowCount * 4L + 16L;
+                    for (byte[] entry : dictBytes) dBytes += 24L + entry.length;
+                    yield dBytes;
+                } else {
+                    int byteLen = rowCount == 0 ? 0
+                            : (stringOffsets[rowCount - 1] + stringLengths[rowCount - 1]);
+                    yield 48L + byteLen + (long) rowCount * 8L;
+                }
+            }
+        };
+    }
+
     public int findDictCode(byte[] target) {
-        if (!isDictionaryEncoded || dictLookup == null) {
+        if (!isDictionaryEncoded || dictBytes == null) {
             return -2; // not dict encoded
         }
-        Integer code = dictLookup.get(new ByteKey(target, Arrays.hashCode(target)));
-        return code != null ? code : -1; // -1 = not present in this RowGroup
+        Map<ByteKey, Integer> map = dictLookup;
+        if (map != null) {
+            Integer code = map.get(new ByteKey(target, Arrays.hashCode(target)));
+            return code != null ? code : -1;
+        }
+        int n = dictBytes.length;
+        if (n <= 32) {
+            for (int i = 0; i < n; i++) {
+                if (Arrays.equals(dictBytes[i], target)) return i;
+            }
+            return -1;
+        }
+        Map<ByteKey, Integer> built = new HashMap<>(n * 2);
+        for (int i = 0; i < n; i++) {
+            byte[] entry = dictBytes[i];
+            built.put(new ByteKey(entry, Arrays.hashCode(entry)), i);
+        }
+        dictLookup = built;
+        Integer code = built.get(new ByteKey(target, Arrays.hashCode(target)));
+        return code != null ? code : -1;
     }
 
     public int findDictCode(String target) {
@@ -211,19 +310,11 @@ public final class ColumnSegment {
         private int[] dictCodes;
         private byte[][] dictList;
         private int dictSize;
-        private Map<ByteKey, Integer> dictMap;
         private byte[] strBytes;
         private int[] strOffsets;
         private int[] strLengths;
         private int strBytesUsed;
-
-        // Scratch key to avoid allocating byte[] when looking up existing dict entry
-        private static final class SliceLookup {
-            byte[] buf;
-            int off;
-            int len;
-            int hash;
-        }
+        private byte[] utf8Scratch;
 
         public Builder(DataType type, int initialCap) {
             this.type = type;
@@ -236,8 +327,6 @@ public final class ColumnSegment {
                     useDict = true;
                     dictCodes = new int[initialCap];
                     dictList = new byte[64][];
-                    dictMap = new HashMap<>(64);
-                    // Also build fallback only when needed
                 }
             }
         }
@@ -352,7 +441,6 @@ public final class ColumnSegment {
             int code = dictSize++;
             dictList[code] = copy;
             dictSlotCodes[slot] = code;
-            dictMap.put(new ByteKey(copy, hash), code);
             return code;
         }
 
@@ -381,7 +469,9 @@ public final class ColumnSegment {
             }
             strOffsets = new int[Math.max(dictCodes.length, count * 2)];
             strLengths = new int[strOffsets.length];
-            strBytes = new byte[Math.max(estBytes * 2, 1024)];
+            int avgLen = count > 0 ? Math.max(8, estBytes / count) : 16;
+            int targetBytes = Math.max(estBytes * 2, dictCodes.length * avgLen);
+            strBytes = new byte[Math.max(targetBytes, 1024)];
             int pos = 0;
             for (int i = 0; i < count; i++) {
                 if (nullBits != null && (nullBits[i >>> 6] & (1L << (i & 63))) == 0) {
@@ -402,7 +492,6 @@ public final class ColumnSegment {
             useDict = false;
             dictCodes = null;
             dictList = null;
-            dictMap = null;
             dictSlotCodes = null;
         }
 
@@ -436,8 +525,22 @@ public final class ColumnSegment {
         }
 
         public void appendString(String s) {
-            byte[] b = s.getBytes(StandardCharsets.UTF_8);
-            appendString(b, 0, b.length);
+            int slen = s.length();
+            byte[] buf = utf8Scratch;
+            if (buf == null || buf.length < slen) {
+                buf = new byte[Math.max(64, slen * 2)];
+                utf8Scratch = buf;
+            }
+            for (int i = 0; i < slen; i++) {
+                char ch = s.charAt(i);
+                if (ch >= 0x80) {
+                    byte[] utf = s.getBytes(StandardCharsets.UTF_8);
+                    appendString(utf, 0, utf.length);
+                    return;
+                }
+                buf[i] = (byte) ch;
+            }
+            appendString(buf, 0, slen);
         }
 
         public int count() {
@@ -448,23 +551,41 @@ public final class ColumnSegment {
             zm.rowCount = count;
             long[] nb = nullBits == null ? null : Arrays.copyOf(nullBits, (count + 63) >>> 6);
             return switch (type) {
-                case INTEGER, DATE -> ColumnSegment.ofInt(type, Arrays.copyOf(ints, count), count, zm, nb);
-                case BIGINT -> ColumnSegment.ofLong(Arrays.copyOf(longs, count), count, zm, nb);
-                case DOUBLE -> ColumnSegment.ofDouble(Arrays.copyOf(doubles, count), count, zm, nb);
-                case BOOLEAN -> ColumnSegment.ofBoolean(Arrays.copyOf(bools, count), count, zm, nb);
+                case INTEGER, DATE -> {
+                    int[] out = ints.length == count ? ints : Arrays.copyOf(ints, count);
+                    ints = null;
+                    yield ColumnSegment.ofInt(type, out, count, zm, nb);
+                }
+                case BIGINT -> {
+                    long[] out = longs.length == count ? longs : Arrays.copyOf(longs, count);
+                    longs = null;
+                    yield ColumnSegment.ofLong(out, count, zm, nb);
+                }
+                case DOUBLE -> {
+                    double[] out = doubles.length == count ? doubles : Arrays.copyOf(doubles, count);
+                    doubles = null;
+                    yield ColumnSegment.ofDouble(out, count, zm, nb);
+                }
+                case BOOLEAN -> {
+                    byte[] out = bools.length == count ? bools : Arrays.copyOf(bools, count);
+                    bools = null;
+                    yield ColumnSegment.ofBoolean(out, count, zm, nb);
+                }
                 case VARCHAR -> {
                     if (useDict) {
-                        yield ColumnSegment.ofDictString(
-                                Arrays.copyOf(dictCodes, count),
-                                Arrays.copyOf(dictList, dictSize),
-                                dictMap,
-                                count, zm, nb);
+                        int[] codes = dictCodes.length == count ? dictCodes : Arrays.copyOf(dictCodes, count);
+                        byte[][] dict = dictList.length == dictSize ? dictList : Arrays.copyOf(dictList, dictSize);
+                        dictCodes = null;
+                        dictList = null;
+                        yield ColumnSegment.ofDictString(codes, dict, null, count, zm, nb);
                     } else {
-                        yield ColumnSegment.ofFlatString(
-                                Arrays.copyOf(strBytes, strBytesUsed),
-                                Arrays.copyOf(strOffsets, count),
-                                Arrays.copyOf(strLengths, count),
-                                count, zm, nb);
+                        byte[] bytes = strBytes.length == strBytesUsed ? strBytes : Arrays.copyOf(strBytes, strBytesUsed);
+                        int[] offs = strOffsets.length == count ? strOffsets : Arrays.copyOf(strOffsets, count);
+                        int[] lens = strLengths.length == count ? strLengths : Arrays.copyOf(strLengths, count);
+                        strBytes = null;
+                        strOffsets = null;
+                        strLengths = null;
+                        yield ColumnSegment.ofFlatString(bytes, offs, lens, count, zm, nb);
                     }
                 }
             };

@@ -290,4 +290,211 @@ class SqlAndEngineUnitTest {
         var htFallback = new com.duckdbj.exec.HashJoinTable(types, new int[]{0}, dup, true);
         assertEquals(com.duckdbj.exec.HashJoinTable.Mode.INT_KEY, htFallback.mode);
     }
+
+    @Test
+    void testSimdBitUnpackAllBitWidths() {
+        Random rng = new Random(2026);
+        int[] counts = {1, 15, 16, 17, 63, 64, 65, 2051};
+        for (int count : counts) {
+            // Test all integer bit widths 0..31
+            for (int bw = 0; bw <= 31; bw++) {
+                int min = -10_000 + bw * 37;
+                int maxDelta = (bw == 0) ? 0 : (bw == 31 ? Integer.MAX_VALUE : ((1 << bw) - 1));
+                var b = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.INTEGER, count);
+                for (int i = 0; i < count; i++) {
+                    int delta = (bw == 0) ? 0 : (i == 0 ? maxDelta : (bw == 31 ? (rng.nextInt() & 0x3FFFFFFF) : rng.nextInt(maxDelta + 1)));
+                    // Keep min + delta within signed 32-bit int when bw == 31
+                    int val = (bw == 31) ? delta : (min + delta);
+                    b.appendInt(val);
+                }
+                var seg = b.build();
+                var enc = com.duckdbj.storage.disk.ColumnCodec.encode(seg);
+                byte[] padded = Arrays.copyOf(enc.bytes(), enc.bytes().length + 64);
+                var scratch = new com.duckdbj.storage.ColumnSegment.DecodeScratch();
+
+                var decScalar = com.duckdbj.storage.disk.ColumnCodec.decode(
+                        seg.type, count, seg.zoneMap, enc.tag(), enc.bytes(), enc.bytes().length, null, false);
+                var decSimdUnpadded = com.duckdbj.storage.disk.ColumnCodec.decode(
+                        seg.type, count, seg.zoneMap, enc.tag(), enc.bytes(), enc.bytes().length, null, true);
+                var decSimdPadded = com.duckdbj.storage.disk.ColumnCodec.decode(
+                        seg.type, count, seg.zoneMap, enc.tag(), padded, enc.bytes().length, scratch, true);
+
+                assertArrayEquals(seg.intData, Arrays.copyOf(decScalar.intData, count), "int scalar bw=" + bw + " n=" + count);
+                assertArrayEquals(seg.intData, Arrays.copyOf(decSimdUnpadded.intData, count), "int simd unpadded bw=" + bw + " n=" + count);
+                assertArrayEquals(seg.intData, Arrays.copyOf(decSimdPadded.intData, count), "int simd padded bw=" + bw + " n=" + count);
+            }
+        }
+
+        // Test DOUBLE_DECIMAL_BITPACK across representative bit-widths (including SIMD 1..25 and >25 fallback)
+        int count = 1037;
+        for (int bw : new int[]{1, 4, 7, 12, 17, 24, 25, 26, 33, 42}) {
+            long maxDelta = (1L << bw) - 1L;
+            var db = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.DOUBLE, count);
+            for (int i = 0; i < count; i++) {
+                long delta = (i == 0) ? 0L : (i == 1 ? maxDelta : (Math.abs(rng.nextLong()) % (maxDelta + 1L)));
+                db.appendDouble((1000L + delta) / 100.0);
+            }
+            var seg = db.build();
+            var enc = com.duckdbj.storage.disk.ColumnCodec.encode(seg);
+            assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_DOUBLE_DECIMAL_BITPACK, enc.tag(), "Expected decimal bitpack for bw=" + bw);
+            byte[] padded = Arrays.copyOf(enc.bytes(), enc.bytes().length + 64);
+            var decScalar = com.duckdbj.storage.disk.ColumnCodec.decode(
+                    seg.type, count, seg.zoneMap, enc.tag(), padded, enc.bytes().length, null, false);
+            var decSimd = com.duckdbj.storage.disk.ColumnCodec.decode(
+                    seg.type, count, seg.zoneMap, enc.tag(), padded, enc.bytes().length, null, true);
+            for (int i = 0; i < count; i++) {
+                long expectedBits = Double.doubleToRawLongBits(seg.doubleData[i]);
+                assertEquals(expectedBits, Double.doubleToRawLongBits(decScalar.doubleData[i]), "double scalar bw=" + bw + " row=" + i);
+                assertEquals(expectedBits, Double.doubleToRawLongBits(decSimd.doubleData[i]), "double simd bw=" + bw + " row=" + i);
+            }
+        }
+    }
+
+    @Test
+    void testBoundedSegmentBufferPoolEvictionAndConcurrency() throws Exception {
+        java.nio.file.Path tmpFile = java.nio.file.Files.createTempFile("duckdbj_pool_test_", ".duckj");
+        try {
+            String sql = "SELECT grp, SUM(v1 + v2) AS s, COUNT(*) AS c FROM big WHERE k >= 10 GROUP BY grp ORDER BY grp";
+            QueryResult expected;
+            // 300,000 rows -> 3 RowGroups (122,880 + 122,880 + 54,240); uncompressed columns ~7.5 MB total
+            try (DuckDBJ db = new DuckDBJ(4)) {
+                db.execute("CREATE TABLE big (k INTEGER, grp VARCHAR, v1 DOUBLE, v2 DOUBLE)");
+                var app = db.catalog().require("big").appender();
+                String[] grps = {"ALPHA", "BETA", "GAMMA", "DELTA", "EPSILON"};
+                for (int i = 0; i < 300_000; i++) {
+                    app.beginRow();
+                    app.appendInt(0, i % 1000);
+                    app.appendString(1, grps[i % grps.length]);
+                    app.appendDouble(2, (i % 500) * 0.25);
+                    app.appendDouble(3, (i % 100) * 0.50);
+                    app.endRow();
+                }
+                app.commit();
+                expected = db.query(sql);
+                db.saveToFile(tmpFile);
+            }
+
+            // 1. Tight 2.8 MB pool (< 7.5 MB total table; each double col is ~2.4 MB, int/dict col ~1.2 MB):
+            //    - Alternating SUM(v1) and SUM(v2) admits each 2.4 MB column and forces Clock-LRU eviction.
+            //    - Running full 7.2 MB query exercises scan-resistant partial admission (pins filter col k, streams wide cols).
+            long tightBudget = 2_800_000L;
+            try (DuckDBJ pooled = DuckDBJ.open(tmpFile, 4, tightBudget)) {
+                var pool = pooled.bufferPool();
+                assertNotNull(pool);
+                pooled.query("SELECT SUM(v1) FROM big");
+                pooled.query("SELECT SUM(v2) FROM big");
+                assertTrue(pool.evictions() > 0, "Alternating 2.4 MB columns in 2.8 MB pool should evict via Clock-LRU");
+                assertTrue(pool.usedBytes() <= tightBudget, "Pool exceeded maxBytes: " + pool.usedBytes());
+
+                pool.resetStats();
+                for (int iter = 0; iter < 3; iter++) {
+                    QueryResult res = pooled.query(sql);
+                    assertEquals(expected.rowCount(), res.rowCount());
+                    for (int r = 0; r < expected.rowCount(); r++) {
+                        assertEquals(expected.getValue(r, 0), res.getValue(r, 0));
+                        assertEquals((Double) expected.getValue(r, 1), (Double) res.getValue(r, 1), 1e-6);
+                        assertEquals(expected.getValue(r, 2), res.getValue(r, 2));
+                    }
+                    assertTrue(pool.usedBytes() <= tightBudget, "Pool exceeded maxBytes: " + pool.usedBytes());
+                }
+                assertTrue(pool.hits() >= 6, "Scan-resistant admission should pin filter col k and hit on iters 2 & 3");
+            }
+
+            // 2. Generous 16 MB pool -> 0 evictions and 100% cache hits on 2nd query
+            try (DuckDBJ warm = DuckDBJ.open(tmpFile, 4, 16L * 1024 * 1024)) {
+                var pool = warm.bufferPool();
+                assertNotNull(pool);
+                warm.query(sql);
+                assertEquals(0L, pool.evictions());
+                pool.resetStats();
+                QueryResult res2 = warm.query(sql);
+                assertEquals(0L, pool.misses(), "Second query should have 0 misses");
+                assertTrue(pool.hits() > 0, "Second query should hit cached segments");
+                assertEquals(expected.rowCount(), res2.rowCount());
+            }
+
+            // 3. Streaming 0-byte pool -> zero SegmentBufferPool, reusable DecodeScratch path
+            try (DuckDBJ stream = DuckDBJ.open(tmpFile, 4, 0L)) {
+                assertNull(stream.bufferPool());
+                QueryResult res3 = stream.query(sql);
+                assertEquals(expected.rowCount(), res3.rowCount());
+                for (int r = 0; r < expected.rowCount(); r++) {
+                    assertEquals((Double) expected.getValue(r, 1), (Double) res3.getValue(r, 1), 1e-6);
+                }
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpFile);
+        }
+    }
+
+    @Test
+    void testAdaptiveRadixHighCardMultiKeyAndMixedNullAgg() {
+        // 30,000 rows (~15 chunks), > 15,000 distinct groups so workers cross PRE_AGG_LIMIT (4096) into 64-way radix partitioning.
+        // Rows 0..10,000 have all non-null keys (fast paths in preAgg), and rows >= 10,000 introduce NULL keys (general path + radix scatter)!
+        String[] queries = {
+                "SELECT k1, SUM(v), COUNT(*) FROM hc GROUP BY k1 ORDER BY k1 NULLS FIRST",
+                "SELECT k1, k2, SUM(v), COUNT(*) FROM hc GROUP BY k1, k2 ORDER BY k1 NULLS FIRST, k2 NULLS FIRST",
+                "SELECT k1, k2, k3, SUM(v) FROM hc GROUP BY k1, k2, k3 ORDER BY k1 NULLS FIRST, k2 NULLS FIRST, k3 NULLS FIRST",
+                "SELECT s1, k2, SUM(v), MIN(v), MAX(v) FROM hc GROUP BY s1, k2 ORDER BY s1 NULLS FIRST, k2 NULLS FIRST",
+                "SELECT s1, SUM(v), COUNT(v) FROM hc GROUP BY s1 ORDER BY s1 NULLS FIRST"
+        };
+
+        QueryResult[] expected = new QueryResult[queries.length];
+        try (DuckDBJ ref = new DuckDBJ(1)) {
+            ref.setSimdEnabled(false);
+            populateHighCardMixedNullTable(ref);
+            for (int q = 0; q < queries.length; q++) {
+                expected[q] = ref.query(queries[q]);
+                assertTrue(expected[q].rowCount() > 10_000, "Query " + q + " should produce >10K groups, got " + expected[q].rowCount());
+            }
+        }
+
+        for (boolean simd : new boolean[]{false, true}) {
+            try (DuckDBJ par = new DuckDBJ(4)) {
+                par.setSimdEnabled(simd);
+                populateHighCardMixedNullTable(par);
+                for (int q = 0; q < queries.length; q++) {
+                    QueryResult actual = par.query(queries[q]);
+                    assertEquals(expected[q].rowCount(), actual.rowCount(), "Row count mismatch for q=" + q + " simd=" + simd);
+                    int cols = expected[q].columnCount();
+                    for (int r = 0; r < expected[q].rowCount(); r++) {
+                        for (int c = 0; c < cols; c++) {
+                            Object ev = expected[q].getValue(r, c);
+                            Object av = actual.getValue(r, c);
+                            if (ev instanceof Double ed && av instanceof Double ad) {
+                                assertEquals(ed, ad, 1e-6, "Value mismatch q=" + q + " row=" + r + " col=" + c);
+                            } else {
+                                assertEquals(ev, av, "Value mismatch q=" + q + " row=" + r + " col=" + c);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void populateHighCardMixedNullTable(DuckDBJ db) {
+        db.execute("CREATE TABLE hc (k1 INTEGER, k2 INTEGER, k3 INTEGER, s1 VARCHAR, v DOUBLE)");
+        var app = db.catalog().require("hc").appender();
+        for (int i = 0; i < 40_000; i++) {
+            int g = i % 22_000;
+            app.beginRow();
+            if (i >= 10_000 && (i % 97 == 0)) app.appendNull(0);
+            else app.appendInt(0, g);
+
+            if (i >= 10_000 && (i % 113 == 0)) app.appendNull(1);
+            else app.appendInt(1, g % 5_000);
+
+            if (i >= 10_000 && (i % 131 == 0)) app.appendNull(2);
+            else app.appendInt(2, g % 1_000);
+
+            if (i >= 10_000 && (i % 89 == 0)) app.appendNull(3);
+            else app.appendString(3, "key_" + g);
+
+            if (i % 149 == 0) app.appendNull(4);
+            else app.appendDouble(4, (i % 250) * 0.5);
+            app.endRow();
+        }
+        app.commit();
+    }
 }

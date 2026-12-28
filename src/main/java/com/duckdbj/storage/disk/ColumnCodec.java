@@ -215,6 +215,11 @@ public final class ColumnCodec {
     // =========================================================================
 
     public static ColumnSegment decode(DataType type, int rowCount, ZoneMap zm, byte tag, byte[] raw) {
+        return decode(type, rowCount, zm, tag, raw, raw.length, null, true);
+    }
+
+    public static ColumnSegment decode(DataType type, int rowCount, ZoneMap zm, byte tag,
+                                       byte[] raw, int rawLen, ColumnSegment.DecodeScratch scratch, boolean simd) {
         if (rowCount == 0) {
             return switch (type) {
                 case INTEGER, DATE -> ColumnSegment.ofInt(type, new int[0], 0, zm, null);
@@ -228,124 +233,102 @@ public final class ColumnCodec {
         if (tag == TAG_CONSTANT) {
             return switch (type) {
                 case INTEGER, DATE -> {
-                    int[] arr = new int[rowCount];
-                    Arrays.fill(arr, zm.minInt);
+                    int[] arr = scratch != null ? scratch.ensureInt(rowCount) : new int[rowCount];
+                    Arrays.fill(arr, 0, rowCount, zm.minInt);
                     yield ColumnSegment.ofInt(type, arr, rowCount, zm, null);
                 }
                 case BIGINT -> {
-                    long[] arr = new long[rowCount];
-                    Arrays.fill(arr, zm.minLong);
+                    long[] arr = scratch != null ? scratch.ensureLong(rowCount) : new long[rowCount];
+                    Arrays.fill(arr, 0, rowCount, zm.minLong);
                     yield ColumnSegment.ofLong(arr, rowCount, zm, null);
                 }
                 case DOUBLE -> {
-                    double[] arr = new double[rowCount];
-                    Arrays.fill(arr, zm.minDouble);
+                    double[] arr = scratch != null ? scratch.ensureDouble(rowCount) : new double[rowCount];
+                    Arrays.fill(arr, 0, rowCount, zm.minDouble);
                     yield ColumnSegment.ofDouble(arr, rowCount, zm, null);
                 }
                 case BOOLEAN -> {
-                    byte[] arr = new byte[rowCount];
-                    Arrays.fill(arr, (byte) zm.minInt);
+                    byte[] arr = scratch != null ? scratch.ensureBool(rowCount) : new byte[rowCount];
+                    Arrays.fill(arr, 0, rowCount, (byte) zm.minInt);
                     yield ColumnSegment.ofBoolean(arr, rowCount, zm, null);
                 }
                 default -> throw new IllegalStateException("CONSTANT not valid for " + type);
             };
         }
 
-        ByteBuffer bb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN);
+        ByteBuffer bb = ByteBuffer.wrap(raw, 0, rawLen).order(ByteOrder.LITTLE_ENDIAN);
         return switch (tag) {
             case TAG_FOR_BITPACK -> {
                 int min = bb.getInt();
                 int bw = bb.get() & 0xFF;
-                int[] out = new int[rowCount];
-                unpackIntDeltas(bb, rowCount, min, bw, out);
+                int[] out = scratch != null ? scratch.ensureInt(rowCount) : new int[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackIntBitpack(raw, bb.position(), rawLen, rowCount, min, bw, out, simd);
                 yield ColumnSegment.ofInt(type, out, rowCount, zm, null);
             }
             case TAG_DOUBLE_DECIMAL_BITPACK -> {
                 long min = bb.getLong();
-                double invScale = 1.0 / bb.getInt();
+                double dScale = bb.getInt();
                 int bw = bb.get() & 0xFF;
-                double[] out = new double[rowCount];
-                if (bw == 0) {
-                    Arrays.fill(out, min * invScale);
-                } else {
-                    long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
-                    long cur = bb.getLong();
-                    int bitPos = 0;
-                    for (int i = 0; i < rowCount; i++) {
-                        long delta;
-                        if (bitPos + bw <= 64) {
-                            delta = (cur >>> bitPos) & mask;
-                            bitPos += bw;
-                            if (bitPos == 64 && i + 1 < rowCount) {
-                                cur = bb.getLong();
-                                bitPos = 0;
-                            }
-                        } else {
-                            int loBits = 64 - bitPos;
-                            long lo = cur >>> bitPos;
-                            cur = bb.getLong();
-                            long hi = cur & ((1L << (bw - loBits)) - 1L);
-                            delta = lo | (hi << loBits);
-                            bitPos = bw - loBits;
-                        }
-                        out[i] = (min + delta) * invScale;
-                    }
-                }
+                double[] out = scratch != null ? scratch.ensureDouble(rowCount) : new double[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackDoubleDecimalBitpack(
+                        raw, bb.position(), rawLen, rowCount, min, dScale, bw, out, simd);
                 yield ColumnSegment.ofDouble(out, rowCount, zm, null);
             }
             case TAG_DICT_BITPACK -> {
                 long[] nullBits = readNullBits(bb);
                 int dictSize = bb.getInt();
                 byte[][] dictBytes = new byte[dictSize][];
-                Map<ColumnSegment.ByteKey, Integer> lookup = new HashMap<>(Math.max(16, dictSize * 2));
                 for (int d = 0; d < dictSize; d++) {
                     int len = bb.getInt();
                     byte[] b = new byte[len];
                     bb.get(b);
                     dictBytes[d] = b;
-                    lookup.put(new ColumnSegment.ByteKey(b, Arrays.hashCode(b)), d);
                 }
                 int bw = bb.get() & 0xFF;
-                int[] codes = new int[rowCount];
-                unpackIntDeltas(bb, rowCount, 0, bw, codes);
-                yield ColumnSegment.ofDictString(codes, dictBytes, lookup, rowCount, zm, nullBits);
+                int[] codes = scratch != null ? scratch.ensureInt(rowCount) : new int[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackIntBitpack(raw, bb.position(), rawLen, rowCount, 0, bw, codes, simd);
+                yield ColumnSegment.ofDictString(codes, dictBytes, null, rowCount, zm, nullBits);
             }
             case TAG_FLAT_STRING -> {
                 long[] nullBits = readNullBits(bb);
                 int bw = bb.get() & 0xFF;
-                int[] lengths = new int[rowCount];
-                unpackIntDeltas(bb, rowCount, 0, bw, lengths);
-                int[] offsets = new int[rowCount];
+                int[] lengths = scratch != null ? scratch.ensureStrLengths(rowCount) : new int[rowCount];
+                int packedBytes = packedLongWords(rowCount, bw) * 8;
+                int packStart = bb.position();
+                com.duckdbj.vector.SimdKernels.unpackIntBitpack(
+                        raw, packStart, packStart + packedBytes, rowCount, 0, bw, lengths, simd);
+                bb.position(packStart + packedBytes);
+                int[] offsets = scratch != null ? scratch.ensureStrOffsets(rowCount) : new int[rowCount];
                 int pos = 0;
                 for (int i = 0; i < rowCount; i++) {
                     offsets[i] = pos;
                     pos += lengths[i];
                 }
                 int bytesLen = bb.getInt();
-                byte[] bytes = new byte[bytesLen];
-                bb.get(bytes);
+                byte[] bytes = scratch != null ? scratch.ensureStrBytes(bytesLen) : new byte[bytesLen];
+                bb.get(bytes, 0, bytesLen);
                 yield ColumnSegment.ofFlatString(bytes, offsets, lengths, rowCount, zm, nullBits);
             }
             case TAG_RAW -> {
                 long[] nullBits = readNullBits(bb);
                 yield switch (type) {
                     case INTEGER, DATE -> {
-                        int[] out = new int[rowCount];
+                        int[] out = scratch != null ? scratch.ensureInt(rowCount) : new int[rowCount];
                         bb.asIntBuffer().get(out, 0, rowCount);
                         yield ColumnSegment.ofInt(type, out, rowCount, zm, nullBits);
                     }
                     case BIGINT -> {
-                        long[] out = new long[rowCount];
+                        long[] out = scratch != null ? scratch.ensureLong(rowCount) : new long[rowCount];
                         bb.asLongBuffer().get(out, 0, rowCount);
                         yield ColumnSegment.ofLong(out, rowCount, zm, nullBits);
                     }
                     case DOUBLE -> {
-                        double[] out = new double[rowCount];
+                        double[] out = scratch != null ? scratch.ensureDouble(rowCount) : new double[rowCount];
                         bb.asDoubleBuffer().get(out, 0, rowCount);
                         yield ColumnSegment.ofDouble(out, rowCount, zm, nullBits);
                     }
                     case BOOLEAN -> {
-                        byte[] out = new byte[rowCount];
+                        byte[] out = scratch != null ? scratch.ensureBool(rowCount) : new byte[rowCount];
                         bb.get(out, 0, rowCount);
                         yield ColumnSegment.ofBoolean(out, rowCount, zm, nullBits);
                     }
@@ -388,35 +371,6 @@ public final class ColumnCodec {
         }
         if (bitPos > 0) {
             bb.putLong(cur);
-        }
-    }
-
-    private static void unpackIntDeltas(ByteBuffer bb, int n, int min, int bw, int[] out) {
-        if (bw == 0) {
-            Arrays.fill(out, min);
-            return;
-        }
-        long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
-        long cur = bb.getLong();
-        int bitPos = 0;
-        for (int i = 0; i < n; i++) {
-            long delta;
-            if (bitPos + bw <= 64) {
-                delta = (cur >>> bitPos) & mask;
-                bitPos += bw;
-                if (bitPos == 64 && i + 1 < n) {
-                    cur = bb.getLong();
-                    bitPos = 0;
-                }
-            } else {
-                int loBits = 64 - bitPos;
-                long lo = cur >>> bitPos;
-                cur = bb.getLong();
-                long hi = cur & ((1L << (bw - loBits)) - 1L);
-                delta = lo | (hi << loBits);
-                bitPos = bw - loBits;
-            }
-            out[i] = min + (int) delta;
         }
     }
 

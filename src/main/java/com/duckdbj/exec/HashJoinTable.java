@@ -97,7 +97,7 @@ public final class HashJoinTable {
         this.intKeys = kCol;
 
         long range = (long) max - (long) min + 1L;
-        long maxAllowed = Math.min(12_000_000L, Math.max(65_536L, (long) valid * 4L));
+        long maxAllowed = Math.min(16_000_000L, Math.max(131_072L, (long) valid * 16L));
         if (range <= 0 || range > maxAllowed) {
             return false;
         }

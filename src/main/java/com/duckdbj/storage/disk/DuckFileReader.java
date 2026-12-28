@@ -28,6 +28,10 @@ public final class DuckFileReader {
     private DuckFileReader() {}
 
     public static FileChannel open(Path file, Catalog catalog, boolean cacheSegments) throws IOException {
+        return open(file, catalog, cacheSegments ? new SegmentBufferPool(Long.MAX_VALUE) : null);
+    }
+
+    public static FileChannel open(Path file, Catalog catalog, SegmentBufferPool pool) throws IOException {
         FileChannel ch = FileChannel.open(file, StandardOpenOption.READ);
         try {
             long size = ch.size();
@@ -94,7 +98,7 @@ public final class DuckFileReader {
                         zm.validCount = dis.readInt();
                         metas[c] = new DuckFileFormat.ColumnBlockMeta(types[c], tag, off, len, zm);
                     }
-                    rgs.add(new RowGroup(ch, metas, rowCount, cacheSegments));
+                    rgs.add(new RowGroup(ch, metas, rowCount, pool));
                 }
                 table.addRowGroups(rgs);
                 catalog.register(table);

@@ -243,17 +243,32 @@ public final class DuckDBJ implements AutoCloseable {
     }
 
     public static DuckDBJ open(Path file, int threads, boolean cacheSegments) throws IOException {
+        return open(file, threads, cacheSegments ? Long.MAX_VALUE : 0L);
+    }
+
+    public static DuckDBJ open(Path file, int threads, long bufferPoolBytes) throws IOException {
         DuckDBJ db = new DuckDBJ(threads);
-        java.nio.channels.FileChannel ch = com.duckdbj.storage.disk.DuckFileReader.open(file, db.catalog, cacheSegments);
+        com.duckdbj.storage.disk.SegmentBufferPool pool =
+                bufferPoolBytes > 0 ? new com.duckdbj.storage.disk.SegmentBufferPool(bufferPoolBytes) : null;
+        java.nio.channels.FileChannel ch = com.duckdbj.storage.disk.DuckFileReader.open(file, db.catalog, pool);
+        db.bufferPool = pool;
         db.openChannels.add(ch);
         return db;
     }
 
+    public com.duckdbj.storage.disk.SegmentBufferPool bufferPool() {
+        return bufferPool;
+    }
+
+    private com.duckdbj.storage.disk.SegmentBufferPool bufferPool;
     private final java.util.List<java.nio.channels.FileChannel> openChannels = new java.util.ArrayList<>();
 
     @Override
     public void close() {
         ctx.close();
+        if (bufferPool != null) {
+            bufferPool.clear();
+        }
         for (java.nio.channels.FileChannel ch : openChannels) {
             try {
                 ch.close();

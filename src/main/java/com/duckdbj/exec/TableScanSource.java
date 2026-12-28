@@ -23,6 +23,7 @@ public final class TableScanSource implements PhysicalSource {
     private final DataType[] outputTypes;
     private final List<BoundExpr> filters;
     private final int[] filterColIndices;
+    private final boolean[] bypassPool; // non-null when disk-backed; true -> stream via DecodeScratch on pool miss
 
     public TableScanSource(Table table, int[] projectedCols, DataType[] outputTypes, List<BoundExpr> filters) {
         this.table = table;
@@ -36,6 +37,97 @@ public final class TableScanSource implements PhysicalSource {
         for (int c = bs.nextSetBit(0); c >= 0; c = bs.nextSetBit(c + 1)) {
             this.filterColIndices[k++] = c;
         }
+        this.bypassPool = computePoolBypass(bs);
+    }
+
+    /**
+     * Scan-resistant column-wise buffer pool admission:
+     *  - If all projected columns across unpruned RowGroups fit within 95% of maxBytes, cache all columns.
+     *  - If the scan exceeds 95% of maxBytes (e.g. a 1.2 GB fact scan against a 512 MB pool), admit
+     *    filter columns first and then narrower payload columns up to 70% of maxBytes (leaving 30%
+     *    headroom for joined dimension tables), streaming remaining wide columns via zero-alloc DecodeScratch.
+     */
+    private boolean[] computePoolBypass(java.util.BitSet filterCols) {
+        if (table.rowGroupCount() == 0 || projectedCols.length == 0) {
+            return null;
+        }
+        RowGroup rg0 = table.rowGroups().get(0);
+        if (!rg0.isDiskBacked()) {
+            return null;
+        }
+        var pool = rg0.bufferPool();
+        boolean[] bypass = new boolean[projectedCols.length];
+        if (pool == null) {
+            java.util.Arrays.fill(bypass, true);
+            return bypass;
+        }
+        long maxBytes = pool.maxBytes();
+        if (maxBytes == Long.MAX_VALUE) {
+            return bypass; // unbounded cache -> admit everything
+        }
+
+        long activeRows = 0;
+        int activeRgs = 0;
+        for (RowGroup rg : table.rowGroups()) {
+            boolean pruned = false;
+            for (BoundExpr f : filters) {
+                if (checkRowGroupZoneMap(f, rg) == -1) {
+                    pruned = true;
+                    break;
+                }
+            }
+            if (!pruned) {
+                activeRows += rg.rowCount;
+                activeRgs++;
+            }
+        }
+        if (activeRows == 0) {
+            return bypass;
+        }
+
+        long[] colEst = new long[projectedCols.length];
+        long totalEst = 0;
+        for (int p = 0; p < projectedCols.length; p++) {
+            long est = switch (outputTypes[p]) {
+                case INTEGER, DATE -> activeRows * 4L + activeRgs * 128L;
+                case BIGINT, DOUBLE -> activeRows * 8L + activeRgs * 128L;
+                case BOOLEAN -> activeRows + activeRgs * 128L;
+                case VARCHAR -> {
+                    var meta = rg0.blockMeta(projectedCols[p]);
+                    boolean dict = meta != null && meta.encodingTag() == com.duckdbj.storage.disk.ColumnCodec.TAG_DICT_BITPACK;
+                    yield dict ? (activeRows * 4L + activeRgs * 2048L) : (activeRows * 24L);
+                }
+            };
+            colEst[p] = est;
+            totalEst += est;
+        }
+
+        long fullScanLimit = maxBytes - (maxBytes / 20); // 95%
+        if (totalEst <= fullScanLimit) {
+            return bypass; // whole scan fits in pool!
+        }
+
+        // Oversized scan: prioritize filter columns, then narrower columns, up to 70% of pool
+        long partialBudget = (maxBytes / 10) * 7;
+        Integer[] order = new Integer[projectedCols.length];
+        for (int p = 0; p < projectedCols.length; p++) order[p] = p;
+        java.util.Arrays.sort(order, (a, b) -> {
+            boolean fa = filterCols.get(a);
+            boolean fb = filterCols.get(b);
+            if (fa != fb) return fa ? -1 : 1;
+            return Long.compare(colEst[a], colEst[b]);
+        });
+
+        long admitted = 0;
+        for (int p : order) {
+            if (admitted + colEst[p] <= partialBudget) {
+                admitted += colEst[p];
+                bypass[p] = false;
+            } else {
+                bypass[p] = true;
+            }
+        }
+        return bypass;
     }
 
     private static List<BoundExpr> optimizeFilters(List<BoundExpr> raw) {
@@ -89,15 +181,31 @@ public final class TableScanSource implements PhysicalSource {
     private static final class ScanState {
         final DataChunk chunk;
         final SelectionVector sel = new SelectionVector(VectorConstants.STANDARD_VECTOR_SIZE);
+        final ColumnSegment.DecodeScratch[] decodeScratch;
+        final boolean[] bypassPool;
 
-        ScanState(DataType[] types) {
+        ScanState(DataType[] types, boolean[] bypassPool) {
             this.chunk = DataChunk.allocate(types, VectorConstants.STANDARD_VECTOR_SIZE);
+            this.decodeScratch = new ColumnSegment.DecodeScratch[types.length];
+            this.bypassPool = bypassPool;
+        }
+
+        ColumnSegment.DecodeScratch scratchFor(int projIdx) {
+            if (bypassPool == null || !bypassPool[projIdx]) {
+                return null;
+            }
+            ColumnSegment.DecodeScratch s = decodeScratch[projIdx];
+            if (s == null) {
+                s = new ColumnSegment.DecodeScratch();
+                decodeScratch[projIdx] = s;
+            }
+            return s;
         }
     }
 
     @Override
     public Object createLocalState(ExecutionContext ctx) {
-        return new ScanState(outputTypes);
+        return new ScanState(outputTypes, bypassPool);
     }
 
     @Override
@@ -118,16 +226,20 @@ public final class TableScanSource implements PhysicalSource {
             }
         }
 
+        ScanState st = (ScanState) localState;
+        DataChunk chunk = st.chunk;
+        boolean simd = ctx.isSimdEnabled();
+
         // Lazy segment array: only decode filter columns first; decode payload columns ONLY if rows survive!
         ColumnSegment[] segs = new ColumnSegment[projectedCols.length];
 
         if (allFiltersGuaranteed || filters.isEmpty()) {
             for (int c = 0; c < projectedCols.length; c++) {
-                segs[c] = rg.getColumn(projectedCols[c]);
+                segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
             }
         } else {
             for (int fc : filterColIndices) {
-                segs[fc] = rg.getColumn(projectedCols[fc]);
+                segs[fc] = rg.getColumn(projectedCols[fc], st.scratchFor(fc), simd);
             }
         }
 
@@ -153,9 +265,6 @@ public final class TableScanSource implements PhysicalSource {
             }
         }
 
-        ScanState st = (ScanState) localState;
-        DataChunk chunk = st.chunk;
-        boolean simd = ctx.isSimdEnabled();
         boolean payloadLoaded = allFiltersGuaranteed || filters.isEmpty();
 
         // 2. Scan RowGroup in 2048-row chunks
@@ -211,7 +320,7 @@ public final class TableScanSource implements PhysicalSource {
                 if (!payloadLoaded) {
                     for (int c = 0; c < projectedCols.length; c++) {
                         if (segs[c] == null) {
-                            segs[c] = rg.getColumn(projectedCols[c]);
+                            segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
                         }
                     }
                     payloadLoaded = true;
