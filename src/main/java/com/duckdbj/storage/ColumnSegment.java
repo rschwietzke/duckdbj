@@ -17,7 +17,7 @@ import java.util.Map;
  * VARCHAR segments automatically use dictionary encoding when distinct values <= MAX_DICT_SIZE.
  */
 public final class ColumnSegment {
-    public static final int MAX_DICT_SIZE = 4096;
+    public static final int MAX_DICT_SIZE = 8192;
 
     public final DataType type;
     public final int rowCount;
@@ -79,9 +79,10 @@ public final class ColumnSegment {
         }
 
         public byte[] ensureStrBytes(int n) {
-            if (strBytesBuf == null || strBytesBuf.length < n) {
+            int need = n + 8; // +8 trailing guard bytes for unaligned 8-byte FSST stores
+            if (strBytesBuf == null || strBytesBuf.length < need) {
                 int cur = strBytesBuf == null ? 65536 : strBytesBuf.length * 2;
-                strBytesBuf = new byte[Math.max(n, cur)];
+                strBytesBuf = new byte[Math.max(need, cur)];
             }
             return strBytesBuf;
         }
@@ -461,6 +462,9 @@ public final class ColumnSegment {
         }
 
         private void convertDictToFlat() {
+            if (nullBits != null && count > 0) {
+                ensureNullBits(count - 1);
+            }
             int estBytes = 0;
             for (int i = 0; i < count; i++) {
                 if (nullBits == null || (nullBits[i >>> 6] & (1L << (i & 63))) != 0) {
@@ -549,6 +553,9 @@ public final class ColumnSegment {
 
         public ColumnSegment build() {
             zm.rowCount = count;
+            if (nullBits != null && count > 0) {
+                ensureNullBits(count - 1);
+            }
             long[] nb = nullBits == null ? null : Arrays.copyOf(nullBits, (count + 63) >>> 6);
             return switch (type) {
                 case INTEGER, DATE -> {

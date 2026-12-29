@@ -47,7 +47,7 @@ public final class HashJoinTable {
     public int bloomMask;
     public boolean useBloom;
 
-    // Optional per-column dictionaries for low-cardinality (<= 4096 distinct) build VARCHAR payload columns
+    // Optional per-column dictionaries for low-cardinality (<= 8192 distinct) build VARCHAR payload columns
     public byte[][][] buildDictValues;
     public int[][] buildDictCodes;
 
@@ -212,8 +212,8 @@ public final class HashJoinTable {
         this.buildDictCodes = new int[cols][];
         if (n == 0) return;
 
-        final int maxDict = 4096;
-        final int tableSize = 8192;
+        final int maxDict = 8192;
+        final int tableSize = 16384;
         final int tableMask = tableSize - 1;
 
         for (int c = 0; c < cols; c++) {

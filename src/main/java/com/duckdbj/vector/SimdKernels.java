@@ -31,10 +31,12 @@ public final class SimdKernels {
 
     private static final VectorSpecies<Byte> B512 = ByteVector.SPECIES_512;
     private static final VectorSpecies<Integer> I512 = IntVector.SPECIES_512;
+    private static final VectorSpecies<Long> L512 = LongVector.SPECIES_512;
     private static final VectorSpecies<Double> D512 = DoubleVector.SPECIES_512;
 
     private static final VectorSpecies<Byte> B256 = ByteVector.SPECIES_256;
     private static final VectorSpecies<Integer> I256 = IntVector.SPECIES_256;
+    private static final VectorSpecies<Long> L256 = LongVector.SPECIES_256;
     private static final VectorSpecies<Double> D256 = DoubleVector.SPECIES_256;
 
     @SuppressWarnings("unchecked")
@@ -917,6 +919,99 @@ public final class SimdKernels {
             }
             long delta = (word >>> ((int) bitPos & 7)) & mask;
             out[i++] = (min + delta) / dScale;
+            bitPos += bw;
+        }
+    }
+
+    /**
+     * Unpacks {@code count} Frame-of-Reference bit-packed 64-bit longs (0 <= bw <= 56) from
+     * little-endian {@code raw[baseOffset .. rawLimit)} into {@code out[0 .. count)}.
+     * Uses 16-lane AVX-512 / 8-lane AVX2 vpermb + I2L widening for 1 <= bw <= 25,
+     * falling back to branchless 4x-unrolled VarHandle LONG_LE loads for 26 <= bw <= 56 and tails.
+     */
+    public static void unpackLongBitpack(byte[] raw, int baseOffset, int rawLimit,
+                                         int count, long min, int bw, long[] out, boolean simd) {
+        if (count <= 0) return;
+        if (bw == 0) {
+            java.util.Arrays.fill(out, 0, count, min);
+            return;
+        }
+        int i = 0;
+        if (simd && bw <= 25) {
+            int maskVal = (1 << bw) - 1;
+            if (HAS_512_UNPACK) {
+                VectorShuffle<Byte> shuf = SHUF_512[bw];
+                IntVector shifts = SHIFT_512[bw];
+                IntVector vMask = IntVector.broadcast(I512, maskVal);
+                LongVector vMin = LongVector.broadcast(L512, min);
+                int stepBytes = bw << 1;
+                int bytePos = baseOffset;
+                while (i + 16 <= count && bytePos + 64 <= raw.length) {
+                    IntVector deltas = ByteVector.fromArray(B512, raw, bytePos)
+                            .rearrange(shuf)
+                            .reinterpretAsInts()
+                            .lanewise(VectorOperators.LSHR, shifts)
+                            .and(vMask);
+                    LongVector lo = (LongVector) deltas.convertShape(VectorOperators.I2L, L512, 0);
+                    LongVector hi = (LongVector) deltas.convertShape(VectorOperators.I2L, L512, 1);
+                    lo.add(vMin).intoArray(out, i);
+                    hi.add(vMin).intoArray(out, i + 8);
+                    i += 16;
+                    bytePos += stepBytes;
+                }
+            } else if (HAS_256_UNPACK) {
+                VectorShuffle<Byte> shuf = SHUF_256[bw];
+                IntVector shifts = SHIFT_256[bw];
+                IntVector vMask = IntVector.broadcast(I256, maskVal);
+                LongVector vMin = LongVector.broadcast(L256, min);
+                int stepBytes = bw;
+                int bytePos = baseOffset;
+                while (i + 8 <= count && bytePos + 32 <= raw.length) {
+                    IntVector deltas = ByteVector.fromArray(B256, raw, bytePos)
+                            .rearrange(shuf)
+                            .reinterpretAsInts()
+                            .lanewise(VectorOperators.LSHR, shifts)
+                            .and(vMask);
+                    LongVector lo = (LongVector) deltas.convertShape(VectorOperators.I2L, L256, 0);
+                    LongVector hi = (LongVector) deltas.convertShape(VectorOperators.I2L, L256, 1);
+                    lo.add(vMin).intoArray(out, i);
+                    hi.add(vMin).intoArray(out, i + 4);
+                    i += 8;
+                    bytePos += stepBytes;
+                }
+            }
+        }
+
+        // Branchless 4x-unrolled VarHandle LONG_LE path (valid for all bw <= 57 since shift <= 7)
+        long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
+        long bitPos = (long) i * bw;
+        int safeLen = raw.length - 8;
+        long step3 = 3L * bw;
+        while (i + 4 <= count && baseOffset + (int) ((bitPos + step3) >>> 3) <= safeLen) {
+            long b0 = bitPos;
+            long b1 = b0 + bw;
+            long b2 = b1 + bw;
+            long b3 = b2 + bw;
+            long w0 = (long) LONG_LE.get(raw, baseOffset + (int) (b0 >>> 3));
+            long w1 = (long) LONG_LE.get(raw, baseOffset + (int) (b1 >>> 3));
+            long w2 = (long) LONG_LE.get(raw, baseOffset + (int) (b2 >>> 3));
+            long w3 = (long) LONG_LE.get(raw, baseOffset + (int) (b3 >>> 3));
+            out[i]     = min + ((w0 >>> ((int) b0 & 7)) & mask);
+            out[i + 1] = min + ((w1 >>> ((int) b1 & 7)) & mask);
+            out[i + 2] = min + ((w2 >>> ((int) b2 & 7)) & mask);
+            out[i + 3] = min + ((w3 >>> ((int) b3 & 7)) & mask);
+            i += 4;
+            bitPos = b3 + bw;
+        }
+        while (i < count) {
+            int byteIdx = baseOffset + (int) (bitPos >>> 3);
+            long word;
+            if (byteIdx <= safeLen) {
+                word = (long) LONG_LE.get(raw, byteIdx);
+            } else {
+                word = readTailLongLE(raw, byteIdx, rawLimit);
+            }
+            out[i++] = min + ((word >>> ((int) bitPos & 7)) & mask);
             bitPos += bw;
         }
     }

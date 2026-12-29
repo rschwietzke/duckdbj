@@ -16,8 +16,17 @@ public final class PhysicalPlanner {
     public static ColumnarBuffer execute(LogicalPlan plan, ExecutionContext ctx) {
         // Check if top-level has Sort/TopN/Limit
         if (plan instanceof LogicalPlan.TopN topN) {
+            int limit = topN.limit();
+            int offset = Math.max(0, topN.offset());
+            if (limit > 0 && !topN.keys().isEmpty() && (long) limit + offset <= 4096L) {
+                PipelineChain chain = buildPipeline(topN.input(), ctx);
+                TopNSink.StreamingTopNSink sink = new TopNSink.StreamingTopNSink(
+                        topN.outputTypes(), topN.keys(), limit, offset);
+                PipelineExecutor.execute(chain.source, chain.operators, sink, ctx);
+                return sink.outputBuffer();
+            }
             ColumnarBuffer input = execute(topN.input(), ctx);
-            return TopNSink.topN(input, topN.keys(), topN.limit(), topN.offset());
+            return TopNSink.topN(input, topN.keys(), limit, offset);
         }
         if (plan instanceof LogicalPlan.Sort sort) {
             ColumnarBuffer input = execute(sort.input(), ctx);
@@ -86,10 +95,8 @@ public final class PhysicalPlanner {
                         a.input().outputTypes(), a.groupKeyCols(), a.aggs(), a.outputTypes());
                 PipelineExecutor.execute(child.source, child.operators, aggSink, ctx);
 
-                // Return a single-threaded source wrapping the materialized aggregate output buffer
-                ColumnarBuffer buf = aggSink.outputBuffer();
-                PhysicalSource bufSource = new BufferSource(buf);
-                yield new PipelineChain(bufSource, new ArrayList<>());
+                // Stream directly from finalized aggregate partitions in parallel (zero eager materialization!)
+                yield new PipelineChain(aggSink.outputSource(), new ArrayList<>());
             }
             case LogicalPlan.Sort s -> {
                 ColumnarBuffer sorted = execute(s, ctx);

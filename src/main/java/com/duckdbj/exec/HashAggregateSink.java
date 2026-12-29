@@ -26,10 +26,10 @@ import java.util.concurrent.Future;
  *  - Zero-allocation SoA open-addressing hash table with reusable gids buffer
  */
 public final class HashAggregateSink implements PhysicalSink {
-    private static final int RADIX_PARTS = 64;
-    private static final int RADIX_SHIFT = 26; // top 6 bits of 32-bit hash -> 0..63
+    private static final int RADIX_PARTS = 128;
+    private static final int RADIX_SHIFT = 25; // top 7 bits of 32-bit hash -> 0..127
     private static final int PRE_AGG_LIMIT = 16_384;
-    private static final int FLUSH_ROWS = VectorConstants.STANDARD_VECTOR_SIZE; // 2048 rows -> ~24-32 KB L1/L2 ring buffer
+    private static final int FLUSH_ROWS = 1024; // compact L1/L2 ring buffer per partition
 
     private final DataType[] inputTypes;
     private final int[] groupKeyCols;
@@ -58,6 +58,8 @@ public final class HashAggregateSink implements PhysicalSink {
     private final Object[] partLocks;
     private final AggTable[] sharedParts;
     private AggTable globalTable;
+    private List<AggTable> finalParts = List.of();
+    private ExecutionContext lastCtx;
     private ColumnarBuffer outputBuffer;
 
     public HashAggregateSink(DataType[] inputTypes, int[] groupKeyCols,
@@ -148,6 +150,8 @@ public final class HashAggregateSink implements PhysicalSink {
 
     @Override
     public void finalizeSink(ExecutionContext ctx) {
+        this.lastCtx = ctx;
+        this.outputBuffer = null;
         if (useAdaptiveRadix) {
             finalizeAdaptiveRadix(ctx);
             return;
@@ -160,13 +164,13 @@ public final class HashAggregateSink implements PhysicalSink {
                 globalTable.initAggRow(0);
             }
         }
-        this.outputBuffer = globalTable.materialize();
+        this.finalParts = globalTable.groupCount > 0 ? List.of(globalTable) : List.of();
     }
 
     private void finalizeAdaptiveRadix(ExecutionContext ctx) {
         int numWorkers = adaptiveWorkers.size();
         if (numWorkers == 0) {
-            this.outputBuffer = new ColumnarBuffer(outputTypes, 0);
+            this.finalParts = List.of();
             return;
         }
 
@@ -190,11 +194,11 @@ public final class HashAggregateSink implements PhysicalSink {
                 else acc.mergeFrom(pre);
             }
             adaptiveWorkers.clear();
-            this.outputBuffer = (acc == null) ? new ColumnarBuffer(outputTypes, 0) : acc.materialize();
+            this.finalParts = (acc == null || acc.groupCount == 0) ? List.of() : List.of(acc);
             return;
         }
 
-        // High-cardinality path: bucket each worker's small preAgg groups into 64 linked lists once
+        // High-cardinality path: bucket each worker's small preAgg groups into RADIX_PARTS linked lists once
         int[][] preHeads = new int[numWorkers][RADIX_PARTS];
         int[][] preNexts = new int[numWorkers][];
         int[][] preCounts = new int[numWorkers][RADIX_PARTS];
@@ -252,12 +256,20 @@ public final class HashAggregateSink implements PhysicalSink {
                         }
                     }
                     for (int w = 0; w < numWorkers; w++) {
-                        ColumnarBuffer[] pbs = adaptiveWorkers.get(w).partBuffers;
+                        AdaptiveRadixState aw = adaptiveWorkers.get(w);
+                        ColumnarBuffer[] pbs = aw.partBuffers;
                         if (pbs != null && pbs[p] != null) {
                             ColumnarBuffer pb = pbs[p];
+                            long[] ph = aw.partHashes != null ? aw.partHashes[p] : null;
+                            int phLen = aw.partHashLen != null ? aw.partHashLen[p] : 0;
                             pbs[p] = null; // free tuple buffer immediately after draining
+                            if (aw.partHashes != null) aw.partHashes[p] = null;
                             if (pb.rowCount > 0) {
-                                pb.emitToConsumer(pt::sink, drainChunk);
+                                if (ph != null && phLen == pb.rowCount) {
+                                    pt.sinkGeneralBufferWithHashes(pb, ph, drainChunk);
+                                } else {
+                                    pb.emitToConsumer(pt::sink, drainChunk);
+                                }
                             }
                         }
                     }
@@ -267,41 +279,119 @@ public final class HashAggregateSink implements PhysicalSink {
         HashJoinBuildSink.waitAll(futures);
         adaptiveWorkers.clear();
 
-        int[] offsets = new int[RADIX_PARTS + 1];
+        List<AggTable> active = new ArrayList<>(RADIX_PARTS);
         for (int p = 0; p < RADIX_PARTS; p++) {
-            offsets[p + 1] = offsets[p] + (mergedParts[p] != null ? mergedParts[p].groupCount : 0);
+            if (mergedParts[p] != null && mergedParts[p].groupCount > 0) {
+                active.add(mergedParts[p]);
+            }
         }
-        int totalGroups = offsets[RADIX_PARTS];
+        this.finalParts = active;
+    }
+
+    /**
+     * Returns a morsel-driven PhysicalSource streaming directly from the finalized
+     * aggregate partitions in parallel — avoiding huge intermediate ColumnarBuffer materializations.
+     */
+    public PhysicalSource outputSource() {
+        return new AggOutputSource(finalParts, outputTypes);
+    }
+
+    public ColumnarBuffer outputBuffer() {
+        if (outputBuffer != null) {
+            return outputBuffer;
+        }
+        int numParts = finalParts.size();
+        if (numParts == 0) {
+            outputBuffer = new ColumnarBuffer(outputTypes, 0);
+            return outputBuffer;
+        }
+        if (numParts == 1) {
+            outputBuffer = finalParts.get(0).materialize();
+            return outputBuffer;
+        }
+        int[] offsets = new int[numParts + 1];
+        for (int p = 0; p < numParts; p++) {
+            offsets[p + 1] = offsets[p] + finalParts.get(p).groupCount;
+        }
+        int totalGroups = offsets[numParts];
         ColumnarBuffer buf = new ColumnarBuffer(outputTypes, Math.max(1, totalGroups));
         buf.rowCount = totalGroups;
-        if (totalGroups > 0) {
-            boolean[] partHasNull = new boolean[RADIX_PARTS];
+
+        // Pre-compute byte offsets for non-null VARCHAR group key columns so strings copy in parallel!
+        boolean[] parallelStrKey = new boolean[gCount];
+        int[][] strByteOffsets = new int[gCount][];
+        for (int g = 0; g < gCount; g++) {
+            if (groupTypes[g] != DataType.VARCHAR) continue;
+            boolean anyNull = false;
+            int totalBytes = 0;
+            int[] bo = new int[numParts + 1];
+            for (int p = 0; p < numParts; p++) {
+                AggTable pt = finalParts.get(p);
+                if (pt.keyIsNull[g] != null) { anyNull = true; break; }
+                bo[p] = totalBytes;
+                totalBytes += pt.strBytesUsed[g];
+            }
+            if (!anyNull) {
+                bo[numParts] = totalBytes;
+                buf.strBytes[g] = new byte[Math.max(64, totalBytes)];
+                buf.strBytesUsed[g] = totalBytes;
+                strByteOffsets[g] = bo;
+                parallelStrKey[g] = true;
+            }
+        }
+
+        int threads = lastCtx != null ? Math.min(lastCtx.threads(), numParts) : 1;
+        boolean[] partHasPost = new boolean[numParts];
+        if (threads > 1) {
             java.util.concurrent.atomic.AtomicInteger nextMat = new java.util.concurrent.atomic.AtomicInteger(0);
-            futures.clear();
-            for (int t = 0; t < workers; t++) {
-                futures.add(ctx.executor().submit(() -> {
+            List<Future<?>> futures = new ArrayList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                futures.add(lastCtx.executor().submit(() -> {
                     int p;
-                    while ((p = nextMat.getAndIncrement()) < RADIX_PARTS) {
-                        AggTable pt = mergedParts[p];
-                        if (pt != null && pt.groupCount > 0) {
-                            partHasNull[p] = pt.materializeInto(buf, offsets[p], false);
-                        }
+                    while ((p = nextMat.getAndIncrement()) < numParts) {
+                        AggTable pt = finalParts.get(p);
+                        partHasPost[p] = pt.materializeIntoParallel(buf, offsets[p], p, parallelStrKey, strByteOffsets);
                     }
                 }));
             }
             HashJoinBuildSink.waitAll(futures);
-            for (int p = 0; p < RADIX_PARTS; p++) {
-                AggTable pt = mergedParts[p];
-                if (pt != null && pt.groupCount > 0 && partHasNull[p]) {
-                    pt.materializeNullsAndStrings(buf, offsets[p]);
-                }
+        } else {
+            for (int p = 0; p < numParts; p++) {
+                partHasPost[p] = finalParts.get(p).materializeIntoParallel(buf, offsets[p], p, parallelStrKey, strByteOffsets);
             }
         }
-        this.outputBuffer = buf;
+        for (int p = 0; p < numParts; p++) {
+            if (partHasPost[p]) {
+                finalParts.get(p).materializeNullsAndStringsFiltered(buf, offsets[p], parallelStrKey);
+            }
+        }
+        outputBuffer = buf;
+        return outputBuffer;
     }
 
-    public ColumnarBuffer outputBuffer() {
-        return outputBuffer;
+    private static final class AggOutputSource implements PhysicalSource {
+        private final List<AggTable> parts;
+        private final DataType[] types;
+
+        AggOutputSource(List<AggTable> parts, DataType[] types) {
+            this.parts = parts;
+            this.types = types;
+        }
+
+        @Override
+        public int morselCount() {
+            return parts.size();
+        }
+
+        @Override
+        public Object createLocalState(ExecutionContext ctx) {
+            return DataChunk.allocate(types, VectorConstants.STANDARD_VECTOR_SIZE);
+        }
+
+        @Override
+        public void scanMorsel(int morselId, Object localState, ExecutionContext ctx, PhysicalOperator.Consumer next) {
+            parts.get(morselId).emitChunks((DataChunk) localState, next);
+        }
     }
 
     private static final int NULL_ONE_INT_HASH = 0x5bd1e995;
@@ -310,17 +400,20 @@ public final class HashAggregateSink implements PhysicalSink {
     /**
      * Adaptive Two-Phase thread-local aggregator with bounded streaming L1/L2 radix buffers:
      *  - Phase 1a: L1/L2-hot pre-aggregation up to PRE_AGG_LIMIT (16,384) groups.
-     *  - Phase 1b: Once > 16,384 groups are seen, scatters rows into 64 bounded 2,048-row
-     *    ring buffers (~8 MB total across 4 workers) that flush L1/L2-hot batches into
-     *    64 lock-striped partition AggTables with zero unbounded tuple materialization!
+     *  - Phase 1b: Once > PRE_AGG_LIMIT groups are seen, scatters rows into 128 bounded 1,024-row
+     *    ring buffers that flush L1/L2-hot batches into 128 lock-striped partition AggTables
+     *    with zero unbounded tuple materialization and pre-hashed general multi-key passthrough!
      */
     private final class AdaptiveRadixState implements LocalSinkState {
         final AggTable preAgg;
         boolean partitioned = false;
         ColumnarBuffer[] partBuffers;
+        long[][] partHashes;
+        int[] partHashLen;
         DataChunk flushChunk;
         int[] rowParts;
         int[] sortedRowIdx;
+        long[] sortedRowHashes;
         int[] partCounts;
         int[] partOffsets;
         int[] writePos;
@@ -332,24 +425,34 @@ public final class HashAggregateSink implements PhysicalSink {
         private void enablePartitioning() {
             this.partitioned = true;
             this.partBuffers = new ColumnarBuffer[RADIX_PARTS];
+            this.partHashes = new long[RADIX_PARTS][];
+            this.partHashLen = new int[RADIX_PARTS];
             this.flushChunk = DataChunk.allocate(inputTypes, VectorConstants.STANDARD_VECTOR_SIZE);
             this.rowParts = new int[VectorConstants.STANDARD_VECTOR_SIZE];
             this.sortedRowIdx = new int[VectorConstants.STANDARD_VECTOR_SIZE];
+            this.sortedRowHashes = new long[VectorConstants.STANDARD_VECTOR_SIZE];
             this.partCounts = new int[RADIX_PARTS];
             this.partOffsets = new int[RADIX_PARTS];
             this.writePos = new int[RADIX_PARTS];
         }
 
         private void flushPartitionBuffer(int p, ColumnarBuffer pb) {
+            long[] ph = partHashes[p];
+            int phLen = partHashLen[p];
             synchronized (partLocks[p]) {
                 AggTable pt = sharedParts[p];
                 if (pt == null) {
-                    pt = new AggTable(4096, preAgg.simd);
+                    pt = new AggTable(2048, preAgg.simd);
                     sharedParts[p] = pt;
                 }
-                pb.emitToConsumer(pt::sink, flushChunk);
+                if (ph != null && phLen == pb.rowCount) {
+                    pt.sinkGeneralBufferWithHashes(pb, ph, flushChunk);
+                } else {
+                    pb.emitToConsumer(pt::sink, flushChunk);
+                }
             }
             pb.clear();
+            partHashLen[p] = 0;
         }
 
         @Override
@@ -370,10 +473,12 @@ public final class HashAggregateSink implements PhysicalSink {
             if (rowParts.length < n) {
                 rowParts = new int[Math.max(n, rowParts.length * 2)];
                 sortedRowIdx = new int[rowParts.length];
+                sortedRowHashes = new long[rowParts.length];
             }
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             Arrays.fill(partCounts, 0);
+            long[] generalPreHashes = null;
 
             if (isOneInt && chunk.vectors[groupKeyCols[0]].validity.allValid) {
                 int[] kd = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
@@ -483,9 +588,9 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
             } else if (!(isOneInt || isOneLong || isTwoInt || isThreeInt || isIntLong || isStrInt || isOneStr)
                     && !preAgg.chunkHasNullKeys(chunk)) {
-                long[] rh = preAgg.computeGeneralChunkHashes(chunk, n, idx);
+                generalPreHashes = preAgg.computeGeneralChunkHashes(chunk, n, idx);
                 for (int i = 0; i < n; i++) {
-                    int p = ((int) rh[i]) >>> RADIX_SHIFT;
+                    int p = ((int) generalPreHashes[i]) >>> RADIX_SHIFT;
                     rowParts[i] = p;
                     partCounts[p]++;
                 }
@@ -505,7 +610,21 @@ public final class HashAggregateSink implements PhysicalSink {
                 pos += partCounts[p];
             }
 
-            if (idx == null) {
+            if (generalPreHashes != null) {
+                if (idx == null) {
+                    for (int i = 0; i < n; i++) {
+                        int wp = writePos[rowParts[i]]++;
+                        sortedRowIdx[wp] = i;
+                        sortedRowHashes[wp] = generalPreHashes[i];
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int wp = writePos[rowParts[i]]++;
+                        sortedRowIdx[wp] = idx[i];
+                        sortedRowHashes[wp] = generalPreHashes[i];
+                    }
+                }
+            } else if (idx == null) {
                 for (int i = 0; i < n; i++) {
                     sortedRowIdx[writePos[rowParts[i]]++] = i;
                 }
@@ -520,8 +639,21 @@ public final class HashAggregateSink implements PhysicalSink {
                 if (cnt == 0) continue;
                 ColumnarBuffer pb = partBuffers[p];
                 if (pb == null) {
-                    pb = new ColumnarBuffer(inputTypes, FLUSH_ROWS + 512);
+                    pb = new ColumnarBuffer(inputTypes, FLUSH_ROWS + 256);
                     partBuffers[p] = pb;
+                }
+                if (generalPreHashes != null && partHashLen[p] == pb.rowCount) {
+                    long[] ph = partHashes[p];
+                    int need = partHashLen[p] + cnt;
+                    if (ph == null || ph.length < need) {
+                        int cap = Math.max(need, FLUSH_ROWS + 256);
+                        ph = ph == null ? new long[cap] : Arrays.copyOf(ph, Math.max(cap, ph.length * 2));
+                        partHashes[p] = ph;
+                    }
+                    System.arraycopy(sortedRowHashes, partOffsets[p], ph, partHashLen[p], cnt);
+                    partHashLen[p] = need;
+                } else {
+                    partHashLen[p] = -1; // mixed null/non-null chunk -> recompute hashes on flush
                 }
                 pb.appendRows(chunk, sortedRowIdx, partOffsets[p], cnt);
                 if (pb.rowCount >= FLUSH_ROWS) {
@@ -2637,6 +2769,86 @@ public final class HashAggregateSink implements PhysicalSink {
             return out;
         }
 
+        void sinkGeneralBufferWithHashes(ColumnarBuffer pb, long[] preHashes, DataChunk chunk) {
+            int total = pb.rowCount;
+            if (total == 0) return;
+            for (int offset = 0; offset < total; offset += VectorConstants.STANDARD_VECTOR_SIZE) {
+                int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, total - offset);
+                chunk.reset();
+                chunk.count = len;
+                for (int c = 0; c < inputTypes.length; c++) {
+                    switch (inputTypes[c]) {
+                        case INTEGER, DATE -> System.arraycopy(pb.intCols[c], offset, ((IntColumnVector) chunk.vectors[c]).data, 0, len);
+                        case BIGINT -> System.arraycopy(pb.longCols[c], offset, ((LongColumnVector) chunk.vectors[c]).data, 0, len);
+                        case DOUBLE -> System.arraycopy(pb.doubleCols[c], offset, ((DoubleColumnVector) chunk.vectors[c]).data, 0, len);
+                        case BOOLEAN -> System.arraycopy(pb.boolCols[c], offset, ((BooleanColumnVector) chunk.vectors[c]).data, 0, len);
+                        case VARCHAR -> {
+                            StringColumnVector sv = (StringColumnVector) chunk.vectors[c];
+                            if (pb.nullBits[c] == null) {
+                                int baseOff = pb.strOffsets[c][offset];
+                                int endIdx = offset + len - 1;
+                                int sliceLen = (pb.strOffsets[c][endIdx] + pb.strLengths[c][endIdx]) - baseOff;
+                                sv.ensureByteCapacity(sliceLen);
+                                System.arraycopy(pb.strBytes[c], baseOff, sv.bytes, 0, sliceLen);
+                                int[] so = pb.strOffsets[c], sl = pb.strLengths[c];
+                                int[] vo = sv.offsets, vl = sv.lengths;
+                                for (int i = 0; i < len; i++) {
+                                    vo[i] = so[offset + i] - baseOff;
+                                    vl[i] = sl[offset + i];
+                                }
+                                sv.bytesUsed = sliceLen;
+                            } else {
+                                for (int i = 0; i < len; i++) {
+                                    if (!pb.isValid(c, offset + i)) sv.validity.setNull(i, sv.capacity);
+                                    else sv.setString(i, pb.strBytes[c], pb.strOffsets[c][offset + i], pb.strLengths[c][offset + i]);
+                                }
+                            }
+                        }
+                    }
+                    if (pb.nullBits[c] != null && inputTypes[c] != DataType.VARCHAR) {
+                        for (int i = 0; i < len; i++) {
+                            if (!pb.isValid(c, offset + i)) chunk.vectors[c].validity.setNull(i, chunk.vectors[c].capacity);
+                        }
+                    }
+                }
+                sinkGeneralWithPreHashes(chunk, len, preHashes, offset);
+            }
+        }
+
+        private void sinkGeneralWithPreHashes(DataChunk chunk, int n, long[] preHashes, int hashOff) {
+            ensureGids(n);
+            int[] gids = gidsScratch;
+            for (int i = 0; i < n; i++) {
+                long h = preHashes[hashOff + i];
+                int s = ((int) h) & slotMask;
+                int found = -1;
+                while (true) {
+                    int gid = slots[s];
+                    if (gid == -1) break;
+                    if (hashes[gid] == h && keysEqualChunk(gid, chunk, i)) {
+                        found = gid;
+                        break;
+                    }
+                    s = (s + 1) & slotMask;
+                }
+                if (found == -1) {
+                    if ((groupCount + 1) * 2 >= slots.length) {
+                        rehash(slots.length * 2);
+                        s = ((int) h) & slotMask;
+                        while (slots[s] != -1) s = (s + 1) & slotMask;
+                    }
+                    found = groupCount++;
+                    ensureGroupCount(groupCount);
+                    slots[s] = found;
+                    hashes[found] = h;
+                    storeChunkKeys(found, chunk, i);
+                    initAggRow(found);
+                }
+                gids[i] = found;
+            }
+            accumulateBatch(chunk, n, null, gids);
+        }
+
         private void sinkGeneral(DataChunk chunk, int n) {
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
@@ -3339,10 +3551,208 @@ public final class HashAggregateSink implements PhysicalSink {
             return needsPostPass;
         }
 
-        void materializeNullsAndStrings(ColumnarBuffer buf, int baseRow) {
+        void emitChunks(DataChunk chunk, PhysicalOperator.Consumer next) {
+            if (groupCount == 0) return;
+            for (int off = 0; off < groupCount; off += VectorConstants.STANDARD_VECTOR_SIZE) {
+                int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, groupCount - off);
+                chunk.reset();
+                chunk.count = len;
+                for (int g = 0; g < gCount; g++) {
+                    ColumnVector dst = chunk.vectors[g];
+                    boolean[] nulls = keyIsNull[g];
+                    switch (groupTypes[g]) {
+                        case INTEGER, DATE -> System.arraycopy(intKeys[g], off, ((IntColumnVector) dst).data, 0, len);
+                        case BIGINT -> System.arraycopy(longKeys[g], off, ((LongColumnVector) dst).data, 0, len);
+                        case DOUBLE -> System.arraycopy(doubleKeys[g], off, ((DoubleColumnVector) dst).data, 0, len);
+                        case BOOLEAN -> System.arraycopy(boolKeys[g], off, ((BooleanColumnVector) dst).data, 0, len);
+                        case VARCHAR -> {
+                            StringColumnVector sv = (StringColumnVector) dst;
+                            if (nulls == null) {
+                                int baseOff = strOffsets[g][off];
+                                int endIdx = off + len - 1;
+                                int sliceLen = (strOffsets[g][endIdx] + strLengths[g][endIdx]) - baseOff;
+                                sv.ensureByteCapacity(sliceLen);
+                                System.arraycopy(strBytes[g], baseOff, sv.bytes, 0, sliceLen);
+                                int[] so = strOffsets[g], sl = strLengths[g];
+                                int[] vo = sv.offsets, vl = sv.lengths;
+                                for (int i = 0; i < len; i++) {
+                                    vo[i] = so[off + i] - baseOff;
+                                    vl[i] = sl[off + i];
+                                }
+                                sv.bytesUsed = sliceLen;
+                            } else {
+                                for (int i = 0; i < len; i++) {
+                                    if (nulls[off + i]) sv.validity.setNull(i, sv.capacity);
+                                    else sv.setString(i, strBytes[g], strOffsets[g][off + i], strLengths[g][off + i]);
+                                }
+                            }
+                        }
+                    }
+                    if (nulls != null && groupTypes[g] != DataType.VARCHAR) {
+                        for (int i = 0; i < len; i++) {
+                            if (nulls[off + i]) dst.validity.setNull(i, dst.capacity);
+                        }
+                    }
+                }
+                for (int a = 0; a < aCount; a++) {
+                    int outCol = gCount + a;
+                    ColumnVector dst = chunk.vectors[outCol];
+                    BoundExpr.AggSpec spec = aggs.get(a);
+                    long[] cs = countStates[a];
+                    switch (spec.func()) {
+                        case COUNT_STAR, COUNT -> System.arraycopy(cs, off, ((LongColumnVector) dst).data, 0, len);
+                        case SUM -> {
+                            if (doubleStates[a] != null) {
+                                double[] src = doubleStates[a];
+                                double[] d = ((DoubleColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            } else {
+                                long[] src = longStates[a];
+                                long[] d = ((LongColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            }
+                        }
+                        case AVG -> {
+                            double[] src = doubleStates[a];
+                            double[] d = ((DoubleColumnVector) dst).data;
+                            for (int i = 0; i < len; i++) {
+                                long c = cs[off + i];
+                                if (c == 0) dst.validity.setNull(i, dst.capacity);
+                                else d[i] = src[off + i] / c;
+                            }
+                        }
+                        case MIN, MAX -> {
+                            if (doubleStates[a] != null) {
+                                double[] src = doubleStates[a];
+                                double[] d = ((DoubleColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            } else if (longStates[a] != null) {
+                                long[] src = longStates[a];
+                                long[] d = ((LongColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            } else if (boolStates[a] != null) {
+                                byte[] src = boolStates[a];
+                                byte[] d = ((BooleanColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            } else if (aggStrValues[a] != null) {
+                                byte[][] src = aggStrValues[a];
+                                StringColumnVector sv = (StringColumnVector) dst;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) sv.validity.setNull(i, sv.capacity);
+                                    else {
+                                        byte[] b = src[off + i];
+                                        sv.setString(i, b, 0, b.length);
+                                    }
+                                }
+                            } else {
+                                int[] src = intStates[a];
+                                int[] d = ((IntColumnVector) dst).data;
+                                for (int i = 0; i < len; i++) {
+                                    if (cs[off + i] == 0) dst.validity.setNull(i, dst.capacity);
+                                    else d[i] = src[off + i];
+                                }
+                            }
+                        }
+                    }
+                }
+                next.accept(chunk);
+            }
+        }
+
+        boolean materializeIntoParallel(ColumnarBuffer buf, int baseRow, int partIdx,
+                                        boolean[] parallelStrKey, int[][] strByteOffsets) {
+            boolean needsPostPass = false;
+            for (int g = 0; g < gCount; g++) {
+                boolean[] nulls = keyIsNull[g];
+                switch (groupTypes[g]) {
+                    case INTEGER, DATE -> System.arraycopy(intKeys[g], 0, buf.intCols[g], baseRow, groupCount);
+                    case BIGINT -> System.arraycopy(longKeys[g], 0, buf.longCols[g], baseRow, groupCount);
+                    case DOUBLE -> System.arraycopy(doubleKeys[g], 0, buf.doubleCols[g], baseRow, groupCount);
+                    case BOOLEAN -> System.arraycopy(boolKeys[g], 0, buf.boolCols[g], baseRow, groupCount);
+                    case VARCHAR -> {
+                        if (parallelStrKey[g]) {
+                            int byteBase = strByteOffsets[g][partIdx];
+                            int used = strBytesUsed[g];
+                            if (used > 0) {
+                                System.arraycopy(strBytes[g], 0, buf.strBytes[g], byteBase, used);
+                            }
+                            int[] so = strOffsets[g], sl = strLengths[g];
+                            int[] bo = buf.strOffsets[g], bl = buf.strLengths[g];
+                            for (int r = 0; r < groupCount; r++) {
+                                bo[baseRow + r] = byteBase + so[r];
+                                bl[baseRow + r] = sl[r];
+                            }
+                        } else {
+                            needsPostPass = true;
+                        }
+                    }
+                }
+                if (nulls != null && groupTypes[g] != DataType.VARCHAR) {
+                    needsPostPass = true;
+                }
+            }
+            for (int a = 0; a < aCount; a++) {
+                int outCol = gCount + a;
+                BoundExpr.AggSpec spec = aggs.get(a);
+                switch (spec.func()) {
+                    case COUNT_STAR, COUNT -> System.arraycopy(countStates[a], 0, buf.longCols[outCol], baseRow, groupCount);
+                    case SUM -> {
+                        if (doubleStates[a] != null) {
+                            for (int r = 0; r < groupCount; r++) {
+                                if (countStates[a][r] == 0) needsPostPass = true;
+                                else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
+                            }
+                        } else {
+                            for (int r = 0; r < groupCount; r++) {
+                                if (countStates[a][r] == 0) needsPostPass = true;
+                                else buf.longCols[outCol][baseRow + r] = longStates[a][r];
+                            }
+                        }
+                    }
+                    case AVG -> {
+                        for (int r = 0; r < groupCount; r++) {
+                            if (countStates[a][r] == 0) needsPostPass = true;
+                            else buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r] / countStates[a][r];
+                        }
+                    }
+                    case MIN, MAX -> {
+                        if (aggStrValues[a] != null) {
+                            needsPostPass = true;
+                            break;
+                        }
+                        for (int r = 0; r < groupCount; r++) {
+                            if (countStates[a][r] == 0) needsPostPass = true;
+                            else if (doubleStates[a] != null) buf.doubleCols[outCol][baseRow + r] = doubleStates[a][r];
+                            else if (longStates[a] != null) buf.longCols[outCol][baseRow + r] = longStates[a][r];
+                            else if (boolStates[a] != null) buf.boolCols[outCol][baseRow + r] = boolStates[a][r];
+                            else buf.intCols[outCol][baseRow + r] = intStates[a][r];
+                        }
+                    }
+                }
+            }
+            return needsPostPass;
+        }
+
+        void materializeNullsAndStringsFiltered(ColumnarBuffer buf, int baseRow, boolean[] parallelStrKey) {
             for (int g = 0; g < gCount; g++) {
                 boolean[] nulls = keyIsNull[g];
                 if (groupTypes[g] == DataType.VARCHAR) {
+                    if (parallelStrKey[g]) continue;
                     for (int r = 0; r < groupCount; r++) {
                         if (nulls != null && nulls[r]) {
                             buf.setNull(g, baseRow + r);

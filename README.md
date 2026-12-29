@@ -5,7 +5,7 @@
 > [!NOTE]
 > **Experimental AI Project:** DuckDBJ is a **purely experimental, AI-driven rewrite** written in Java using **Google Gemini** models. It is **not** a production database or a drop-in replacement for official DuckDB. Its purpose is to demonstrate that modern **Java** is a **fast, very capable, and secure** (memory-safe, bounds-checked, sandboxable) systems language — able to go head-to-head with native C++ analytical engines without JNI, manual memory management, or native memory-safety vulnerabilities. Should this experiment ever evolve into a production project, it would adopt an independent name — such as **CremaDB** or **RistrettoDB**.
 
-DuckDBJ explores how far modern JVM engineering — primitive Structure-of-Arrays (SoA) columns, Java 21 Vector API AVX2 / AVX-512 SIMD, on-the-fly dictionary encoding, footer-resident zone maps, subset-DP join ordering, Bloom-filtered parallel hash joins, bounded two-phase 64-way radix aggregation, scan-resistant Clock-LRU buffer management, and compressed `.duckj` persistent storage — can go head-to-head against native C++ **DuckDB (`org.duckdb:duckdb_jdbc:2.0.1.0`)**.
+DuckDBJ explores how far modern JVM engineering — primitive Structure-of-Arrays (SoA) columns, Java 21 Vector API AVX2 / AVX-512 SIMD, on-the-fly 8K dictionary encoding, pure-Java FSST string compression, footer-resident zone maps, subset-DP join ordering, Bloom-filtered & dictionary-cached parallel hash joins, bounded two-phase 128-way streaming radix aggregation, parallel TopN, scan-resistant Clock-LRU buffer management, and compressed `.duckj` persistent storage — can go head-to-head against native C++ **DuckDB (`org.duckdb:duckdb_jdbc:2.0.1.0`)**.
 
 ---
 
@@ -14,13 +14,13 @@ DuckDBJ explores how far modern JVM engineering — primitive Structure-of-Array
 | Capability | DuckDBJ (Pure Java 21) | Why It Matters |
 |---|---|---|
 | **Zero Runtime Dependencies & Memory Safety** | Pure JDK 21 (`jdk.incubator.vector`), no JNI/FFM, no native `.so`/`.dll` | Drop-in portability across OS/arch, instant startup, standard JVM profiling (`JFR`, `async-profiler`), bounds-checked memory safety with zero native crashes or buffer-overflow vulnerabilities |
-| **Beats C++ DuckDB on In-Memory OLAP** | Faster than DuckDB C++ on **10 of 11** TPC-H SF 1.0 queries (**0.20×–0.98×**) & **27 of 43** open-source queries (**0.71×** geomean) | `M3` (`5.0×` faster), `M5` join (`2.9×` faster), `1BRC` (`4/4`, `0.39×`), `ClickBench` (`11/16`, `0.59×`), `NYC Taxi` (`4/6`, `0.71×`), `SSB` (`4/6`, `0.87×`) |
+| **Beats C++ DuckDB on All 5 Open-Source Suites** | Faster than DuckDB C++ on **10/11** TPC-H SF 1.0 queries (**0.20×–0.98×**) & **29/43** open-source queries (**0.64×** geomean) | Leads **every** suite in-memory: `1BRC` (**0.36×**, `4/4`), `ClickBench` (**0.56×**, `12/16`), `NYC Taxi` (**0.73×**, `3/6`), `SSB` (**0.75×**, `5/6`), `H2O` (**0.83×**, `5/11`, `H2O_J4` **0.32×**) |
 | **10×–31× Faster Programmatic Java Writes** | **68M–198M rows/s** via `Table.Appender` vs `3.2M–6.2M rows/s` in `DuckDBAppender` | Zero JNI crossing or C-string marshaling; matches or beats DuckDB C++'s zero-JNI internal `INSERT INTO dst SELECT *` (`10.1–29.3 ms` vs `11.0–45.3 ms` for 2M rows) |
-| **25.9–44.0 GB/s Single-Core SIMD Unpacking** | AVX-512 `vpermb` + `vpsrlvd` bit-unpacking (**8.7×–26.9×** over scalar) | Persistent `.duckj` zero-cache streaming (`0 MB` pool) beats warm DuckDB C++ on 4 of 11 SF 5.0 queries (`30M` rows) |
-| **Runs 4.1 GB / 30M Rows Inside `-Xmx512m`** | **11/11** SF 5.0 queries pass in `512 MB` heap (`175 ms` GC); **10/11** in **`256 MB`** | Zero-allocation `DecodeScratch` + bounded `~8 MB` streaming radix buffers keep post-GC heap at `3–14 MB` |
-| **Scan-Resistant Bounded Clock-LRU Pool** | Lock-free `O(1)` hit path, **89.1%–96.0%** hit rates under tight budgets | Pins filter/key columns (`≤ 70%` of budget) and streams wide payload columns without cyclic LRU thrashing; beats DuckDB C++ on **30 of 43** open-source disk queries (**0.77×** geomean) |
-| **On-the-Fly String Compression & Fast Open** | `2.5×` less RAM than uncheckpointed DuckDB on redundant strings; `3.7–7.5 ms` open | Dictionary-encodes `≤ 4,096`-distinct columns directly during append (`30.5 MB` vs `78.0 MB` for 2M rows) and stores `35–38%` smaller `.duckj` files on redundant strings |
-| **100% Verified Against DuckDB C++** | **25/25** test suites, **11** DuckDB SQLLogicTest suites, **810** fuzzer runs | Every query across TPC-H, 5 open-source suites (`215` checks), SQLLogicTest, and randomized differential fuzzing matches DuckDB C++ with `0` failures |
+| **25.9–44.0 GB/s Single-Core SIMD Unpacking** | AVX-512 `vpermb` + `vpsrlvd` bit-unpacking (**8.7×–26.9×** over scalar) | Zero-cache `.duckj` streaming (`0 MB` pool) beats warm DuckDB C++ overall across all 43 open-source queries (**0.95×** geomean) and 4/11 SF 5.0 queries (`30M` rows) |
+| **Runs 4.1 GB / 30M Rows Inside `-Xmx512m`** | **11/11** SF 5.0 queries pass in `512 MB` heap (`175 ms` GC); **10/11** in **`256 MB`** | Zero-allocation `DecodeScratch` + bounded streaming radix buffers keep post-GC heap at `3–14 MB` |
+| **Scan-Resistant Bounded Clock-LRU Pool** | Lock-free `O(1)` hit path, **89.1%–96.0%** hit rates under tight budgets | Beats DuckDB C++ on **all 5/5** open-source suites on disk (**28/43** wins, **0.77×** Pool geomean) without cyclic LRU thrashing |
+| **FSST + 8K Dict + BIGINT FoR Compression** | **31.5% smaller** total `.duckj` files (**395.0 MB** vs **576.8 MB** `.duckdb`); `3.7–7.5 ms` open | Pure-Java FSST (`VarHandle` 8-byte stores), `≤ 8,192`-distinct dictionaries, and SIMD `BIGINT` FoR shrink `h2o` by 45% (`131.8 vs 239.8 MB`) and unique-string `W5` by 47% (`21.2 vs 40.3 MB`) |
+| **100% Verified Against DuckDB C++** | **28/28** test suites, **11** DuckDB SQLLogicTest suites, **810** fuzzer runs | Every query across TPC-H, 5 open-source suites (`215` checks), FSST/FoR codec round-trips, SQLLogicTest, and randomized differential fuzzing matches DuckDB C++ with `0` failures |
 
 ---
 
@@ -70,16 +70,16 @@ flowchart LR
     Opt --> Exec["Push-Based Morsel PipelineExecutor\n(2048-row DataChunk + SelectionVector)"]
 
     subgraph Storage["Columnar Storage (122,880-row RowGroups)"]
-        Mem["In-Memory ColumnSegments\n(Primitive Arrays, On-the-Fly Dict, ZoneMaps)"]
-        Disk[".duckj Compressed File\n(FOR, DEC_DBL, DICT, FLAT, CONST)\n+ Footer ZoneMaps + pread"]
+        Mem["In-Memory ColumnSegments\n(Primitive Arrays, 8K Dict, ZoneMaps)"]
+        Disk[".duckj Compressed File\n(FOR_INT/LONG, DEC_DBL, DICT, FSST, CONST)\n+ Footer ZoneMaps + pread"]
         Pool["Scan-Resistant Clock-LRU\nSegmentBufferPool / DecodeScratch"]
         Disk --> Pool
     end
 
     Storage --> Exec
     Exec --> SIMD["Java 21 Vector API (AVX-512)\nFilters, FMA Reductions,\nvpermb Bit-Unpacking"]
-    Exec --> Joins["Parallel HashJoin\n(DIRECT_INT, INT/LONG_KEY, Bloom)"]
-    Exec --> Aggs["HashAggregateSink\n(Dict Direct + Bounded 64-Way Radix)"]
+    Exec --> Joins["Parallel HashJoin\n(DIRECT_INT, INT/LONG_KEY,\nDict-Cached STR_KEY, Bloom)"]
+    Exec --> Aggs["HashAggregateSink & TopN\n(Dict Direct, Streaming 128-Way Radix,\nParallel Bounded-Heap TopN)"]
 ```
 
 - **Types & Vectors (`com.duckdbj.types`, `com.duckdbj.vector`)**
@@ -87,13 +87,13 @@ flowchart LR
   - Primitive columnar arrays (`IntColumnVector`, `LongColumnVector`, `DoubleColumnVector`, `BooleanColumnVector`), dual-mode `StringColumnVector` (contiguous UTF-8 byte arena + dictionary codes), and zero-allocation Howard Hinnant `DateUtil`.
   - `SimdKernels` (`jdk.incubator.vector`, 16-lane AVX-512 `int` / 8-lane `double` + AVX2 & scalar fallbacks):
     - Dense SIMD comparisons, fused range filters, `FMA` reductions (`sumDouble`, `sumMulDouble`, `sumMulOneMinusDouble`) with all-zero/all-ones mask shortcuts.
-    - **AVX-512 `vpermb` + `vpsrlvd` SIMD bit-unpacking** (`unpackIntBitpack`, `unpackDoubleDecimalBitpack`) using precomputed loop-invariant byte-permute tables (`1..25` bits) and 4×-unrolled branchless `VarHandle` `LONG_LE` fallbacks.
+    - **AVX-512 `vpermb` + `vpsrlvd` SIMD bit-unpacking** (`unpackIntBitpack`, `unpackLongBitpack`, `unpackDoubleDecimalBitpack`) using precomputed loop-invariant byte-permute tables (`1..25` bits) and 4×-unrolled branchless `VarHandle` `LONG_LE` fallbacks (up to `56` bits for `BIGINT` FoR).
 - **In-Memory & Persistent Storage (`com.duckdbj.storage`, `com.duckdbj.storage.disk`)**
   - Immutable `122,880`-row `RowGroup`s (60 chunks) with per-column min/max `ZoneMap`s.
-  - Lock-free parallel `Table.Appender` & `ColumnSegment.Builder` with zero-allocation ASCII `String` scratch encoding, on-the-fly per-segment dictionary encoding (`≤ 4,096` distinct values) with automatic conversion to contiguous UTF-8 byte arenas on high-cardinality columns, exact-size `RowGroup` array transfer, and lazy `findDictCode` lookup.
+  - Lock-free parallel `Table.Appender` & `ColumnSegment.Builder` with zero-allocation ASCII `String` scratch encoding, on-the-fly per-segment dictionary encoding (`≤ 8,192` distinct values) with automatic conversion to contiguous UTF-8 byte arenas on high-cardinality columns, exact-size `RowGroup` array transfer, and lazy `findDictCode` lookup.
   - Parallel byte-buffer `CsvLoader` splitting large `.csv`/`.tbl` files across worker threads on newline boundaries.
-  - **Single-file `.duckj` storage & buffer manager (`ColumnCodec`, `SegmentBufferPool`, `DuckFileWriter`, `DuckFileReader`)**:
-    - Encodings: `CONSTANT` (0 bytes), `FOR_BITPACK` (Frame-of-Reference + bit-packing for `INTEGER`/`DATE`), lossless IEEE-754 bit-exact `DOUBLE_DECIMAL_BITPACK` (scale `1` or `100`), `DICT_BITPACK`, `FLAT_STRING`, and `RAW` (with optional null bitset).
+  - **Single-file `.duckj` storage & buffer manager (`ColumnCodec`, `FsstCodec`, `SegmentBufferPool`, `DuckFileWriter`, `DuckFileReader`)**:
+    - Encodings: `CONSTANT` (0 bytes), `FOR_BITPACK` (`INTEGER`/`DATE`), `FOR_LONG_BITPACK` (`BIGINT`, `bw ≤ 56`), lossless IEEE-754 bit-exact `DOUBLE_DECIMAL_BITPACK` (scale `1`, `10`, or `100`), `DICT_BITPACK`, **`FSST_STRING`** (pure Java 21 VLDB 2020 5-generation symbol-table training + 1-instruction `VarHandle` 8-byte unaligned decode), `FLAT_STRING`, and `RAW` (with optional null bitset).
     - Footer-resident `ZoneMap`s (zero I/O on pruned `RowGroup`s) and lock-free positional `FileChannel.read(buf, pos)` (`pread`) into `+64`-guard-padded thread-local I/O scratch.
     - **Zero-allocation streaming** via reusable per-column `DecodeScratch` (`DuckDBJ.open(file, threads, 0L)`).
     - **Bounded Second-Chance Clock-LRU `SegmentBufferPool`** (`DuckDBJ.open(file, threads, bufferPoolBytes)`) with lock-free `O(1)` slot hits and **scan-resistant column-wise admission** in `TableScanSource` (admits filter & narrow columns up to 70% of the pool on oversized scans while streaming wide payload columns through `DecodeScratch`, preventing cyclic LRU thrashing and Old-Gen GC churn).
@@ -103,8 +103,8 @@ flowchart LR
   - Optimizer: constant folding, conjunctive predicate pushdown, equivalence-class propagation, exact bottom-up **subset-DP join ordering** (`n ≤ 10`, greedy fallback for `n > 10`) with `ZoneMap`-derived NDV, projection pruning, and `Limit(Sort) -> TopN` rewrite.
 - **Execution Engine (`com.duckdbj.exec`, `com.duckdbj.api`)**
   - `TableScanSource`: `ZoneMap` pruning, all-match bypass, range fusion, selectivity ordering, late materialization, lazy disk decoding, and dictionary-code filter pushdown.
-  - `HashJoinTable` / `HashJoinProbeOperator`: parallel build merging, `DIRECT_INT` `O(1)` direct-array lookup (`≤ 16×` range density, `≤ 16M` slots) with automatic `INT_KEY` fallback on duplicates, packed 2×`int` `LONG_KEY`, 64-bit word Bloom + min/max range pre-filtering, and outer-join support.
-  - `HashAggregateSink`: SIMD scalar reduction, 1-/2-column dictionary direct-lookup (zero hashing on Q1/M3/Q5), and **bounded two-phase 64-way streaming radix aggregation** (`AdaptiveRadixState`) for all multi-threaded keyed aggregations (`ONE_INT`, `TWO_INT`, `THREE_INT`, `STR_INT`, general): L2-hot pre-aggregation up to `16,384` groups, then 64-way radix scattering through bounded `2,048`-row ring buffers (`~8 MB` fixed across 4 threads) flushing into 64 lock-striped partition tables with fused `SUM(DOUBLE)` loops.
+  - `HashJoinTable` / `HashJoinProbeOperator`: parallel build merging, `DIRECT_INT` `O(1)` direct-array lookup (`≤ 16×` range density, `≤ 16M` slots) with automatic `INT_KEY` fallback on duplicates, packed 2×`int` `LONG_KEY`, `STR_KEY` with lazy `O(1)` per-probe-dictionary direct match caching (`probeDictMatch`), 64-bit word Bloom + min/max range pre-filtering, and outer-join support.
+  - `HashAggregateSink` & `TopNSink.StreamingTopNSink`: SIMD scalar reduction, 1-/2-column dictionary direct-lookup (zero hashing on Q1/M3/Q5), **bounded two-phase 128-way streaming radix aggregation** (`AdaptiveRadixState`) with pre-hashed partition passthrough and direct parallel partition emission (`AggOutputSource`) straight into **parallel thread-local bounded-heap TopN** with inline key-0 primitive short-circuiting (zero intermediate full-table materialization).
 
 ---
 
@@ -158,7 +158,7 @@ try (DuckDBJ diskDb = DuckDBJ.open(Path.of("events.duckj"), 4, 256L * 1024 * 102
 Requires **Java 21** and **Maven 3.9+** (`junit-jupiter` and `duckdb_jdbc:2.0.1.0` are test-scope only).
 
 ```bash
-# Run full correctness suite (25 JUnit tests: unit, TPC-H + 5 open-source cross-checks, 11 SQLLogicTest suites, 810 fuzzer runs)
+# Run full correctness suite (28 JUnit tests: unit, TPC-H + 5 open-source cross-checks, 11 SQLLogicTest suites, 810 fuzzer runs)
 mvn test
 
 # Build test classpath once
@@ -307,7 +307,7 @@ Pre-generated in-memory datasets (`2,000,000` rows/run, 2w/5m median ms) compari
 | `W5_unique_long` (`2M` × `32 B`) | 125.8 ms | 67.4 ms | 37.5 ms *(53M/s)* | **25.1 ms *(80M/s)*** | 1,399.2 ms | 415.6 ms | **19.0 ms *(105M/s)*** |
 | `W6_mixed_red+uniq` (`32` + `2M` uniq) | 202.2 ms | 96.0 ms | 62.6 ms *(32M/s)* | **29.3 ms *(68M/s)*** | 1,944.0 ms | 618.4 ms | 45.3 ms *(44M/s)* |
 
-*Direct Write + Persist to Disk (`2.0M` rows, 4T)*: `W2_redundant_16str` completes in **`159.1 ms`** (`8.82 MB` `.duckj`) vs `5,831.1 ms` (`23.51 MB` `.duckdb`); `W5_unique_long` completes in **`264.6 ms`** (`70.33 MB` `.duckj`) vs `6,523.0 ms` (`56.01 MB` `.duckdb`).
+*Direct Write + Persist to Disk (`2.0M` rows, 4T, with FSST + `BIGINT` FoR)*: `W2_redundant_16str` completes in **`369.5 ms`** (**`8.11 MB`** `.duckj`) vs `20,823.6 ms` (`16.51 MB` `.duckdb`); `W5_unique_long` (2M unique 32B strings) completes in **`763.9 ms`** (**`21.18 MB`** `.duckj` via pure-Java FSST — **47% smaller** and **11.4× faster** than `.duckdb`'s `8,699.1 ms` / `40.26 MB`!).
 
 ---
 
@@ -318,16 +318,16 @@ Measured via post-GC JVM heap delta vs. DuckDB's `SELECT SUM(memory_usage_bytes)
 | Workload (`2.0M` rows) | DuckDBJ Live Heap | DuckDB After Append *(no ckpt)* | DuckDB After `FORCE CHECKPOINT` | `.duckj` on Disk | `.duckdb` on Disk | DuckDB Storage Encodings |
 |---|---:|---:|---:|---:|---:|---|
 | `W1_numeric_only` (`24 B/row`) | **44.9 MB** | 58.5 MB | **20.0 MB** | 28.36 MB | **20.26 MB** | `BitPacking`, `ALP`/`ALPRD` |
-| `W2_redundant_16str` (`16` × `20 B`) | **30.5 MB** | 78.0 MB | **13.8 MB** | **8.83 MB** | 14.26 MB | `BitPacking`, `DICT_FSST`, `ALP` |
+| `W2_redundant_16str` (`16` × `20 B`) | **30.5 MB** | 78.0 MB | **13.8 MB** | **8.11 MB** | 16.51 MB | `BitPacking`, `DICT_FSST`, `ALP` |
 | `W3_redundant_2Kstr` (`2K` × `22 B`) | **32.5 MB** | 82.0 MB | **16.8 MB** | **11.33 MB** | 17.26 MB | `BitPacking`, `DICT_FSST`, `ALP` |
 | `W4_unique_short` (`2M` × `12 B`) | 70.5 MB | 62.0 MB | **23.5 MB** | 31.71 MB | **23.26 MB** | `BitPacking`, `DICT_FSST`, `ALP` |
-| `W5_unique_long` (`2M` × `32 B` patterned) | 104.2 MB | 98.8 MB | **28.8 MB** | 70.33 MB | **29.01 MB** | `BitPacking`, `DICT_FSST`, `ALP` |
-| `W6_mixed_red+uniq` (`32` + `2M` × `32 B`) | **111.8 MB** | 147.8 MB *(305 MB RSS)* | **30.3 MB** | 71.54 MB | **30.76 MB** | `BitPacking`, `DICT_FSST`, `ALP` |
+| `W5_unique_long` (`2M` × `32 B` patterned) | 104.2 MB | 98.8 MB | **28.8 MB** | **21.18 MB** *(FSST)* | 40.26 MB | `BitPacking`, `DICT_FSST`, `ALP` |
+| `W6_mixed_red+uniq` (`32` + `2M` × `32 B`) | **111.8 MB** | 147.8 MB *(305 MB RSS)* | **30.3 MB** | — *(FSST)* | 30.76 MB | `BitPacking`, `DICT_FSST`, `ALP` |
 | `W7_random_hex_32B` (`2M` × `32 B` random) | 103.5 MB | 98.8 MB | **46.8 MB** *(170 ms ckpt)* | — | — | `BitPacking`, `DICT_FSST`, `ALP` |
 
-- **Immediate in-memory writes**: DuckDBJ uses **2.5× less RAM** than uncheckpointed DuckDB on redundant strings (on-the-fly dictionary encoding) and **23–24% less RAM** on numeric and mixed workloads.
-- **Post-checkpoint compression**: DuckDB's `FORCE CHECKPOINT` applies `ALP` floating-point compression and `DICT_FSST` string compression in RAM, shrinking tables `2.0×–3.7×` smaller than DuckDBJ's live heap (including `2.1×` on random hex UUIDs).
-- **On disk**: `.duckj` is **35–38% smaller** than `.duckdb` on redundant strings (`DICT_BITPACK` without 256 KB block padding), while `.duckdb` is `1.4×–2.4×` smaller on unique strings thanks to FSST.
+- **Immediate in-memory writes**: DuckDBJ uses **2.5× less RAM** than uncheckpointed DuckDB on redundant strings (on-the-fly 8K dictionary encoding) and **23–24% less RAM** on numeric and mixed workloads.
+- **Post-checkpoint compression**: DuckDB's `FORCE CHECKPOINT` applies `ALP` floating-point compression and `DICT_FSST` string compression in RAM, shrinking live RAM `2.0×–3.7×` smaller than DuckDBJ's live heap.
+- **On disk**: With pure-Java **FSST** (`FsstCodec`), 8K `DICT_BITPACK`, and `BIGINT` FoR bit-packing, `.duckj` is now **47–51% smaller** than `.duckdb` on both redundant strings (`8.11 vs 16.51 MB`) and unique patterned strings (`21.18 vs 40.26 MB`), and **31.5% smaller overall** across all five open-source benchmark suites (`395.0 MB` vs `576.8 MB`).
 
 ---
 
@@ -335,29 +335,29 @@ Measured via post-GC JVM heap delta vs. DuckDB's `SELECT SUM(memory_usage_bytes)
 
 `OpenSourceBenchmarkRunner` extends the benchmark suite beyond TPC-H with five flagship open-source analytical workloads from the DuckDB ecosystem — **1BRC** (`gunnarmorling/1brc`), **H2O.ai / DuckDB Labs `db-benchmark`** (`duckdblabs/db-benchmark` GroupBy `G1` + Join `J1`), **ClickBench** (`ClickHouse/ClickBench` `hits`), **NYC TLC Taxi** (`duckdb/taxi-benchmark` + 265 spatial zones), and **Star Schema Benchmark (`SSB` Flights 1–4)**. Every single query (`43/43`) is verified bit/tolerance-exact (`OK`) against official DuckDB `v2.0.1`:
 
-| Suite (SF 1.0, 4T) | Rows | Raw Size | In-Mem CSV Load (J / D) | Live RAM (J / D) | In-Mem Wins (`J4 < D4`) | In-Mem Geomean *(Before → After)* | `.duckj` / `.duckdb` | Disk Ingest (J / D) | Disk Wins (`Pool < D`) | Disk Pool Geomean *(Before → After)* |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`1brc`** *(Weather Stations, `;` UTF-8)* | `10.00M` | `127.1 MB` | 0.95 s / **0.70 s** (1.36×) | **115 MB** / 225 MB | **4 / 4** | 1.14× → **0.39×** | **21.8** / 29.5 MB | 1.80 s / **1.44 s** (1.25×) | **4 / 4** | 2.58× → **0.63×** |
-| **`h2o`** *(GroupBy `G1` + Join `J1`)* | `11.01M` | `458.6 MB` | 2.91 s / **2.57 s** (1.13×) | **576 MB** / 739 MB | **4 / 11** | 1.25× → **1.07×** | **223.9** / 239.8 MB | **4.58 s** / 29.78 s (**0.15×**) | **5 / 11** | 1.24× → **1.25×** |
-| **`clickbench`** *(Web Analytics `hits`)* | `3.00M` | `682.1 MB` | **2.15 s** / 3.07 s (**0.70×**) | **327 MB** / 786 MB | **11 / 16** | 2.01× → **0.59×** | 94.5 / **68.5 MB** | 5.35 s / **4.42 s** (1.21×) | **12 / 16** | 3.00× → **0.58×** |
-| **`taxi`** *(NYC TLC Rides + 265 Zones)* | `5.00M` | `363.2 MB` | **1.85 s** / 2.45 s (**0.76×**) | **401 MB** / 553 MB | **4 / 6** | 1.18× → **0.71×** | 99.0 / **77.5 MB** | **3.93 s** / 5.15 s (**0.76×**) | **4 / 6** | 1.44× → **0.89×** |
-| **`ssb`** *(Star Schema Flights 1–4)* | `6.23M` | `330.5 MB` | **1.57 s** / 1.78 s (**0.88×**) | **262 MB** / 345 MB | **4 / 6** | 2.62× → **0.87×** | **93.1** / 158.8 MB | **2.76 s** / 4.11 s (**0.67×**) | **5 / 6** | 2.48× → **0.65×** |
-| **OVERALL (`5` Suites, `14` Tables)** | **`35.24M`** | **`1,961.5 MB`** | **9.44 s** / 10.57 s (**0.89×**) | **1,681 MB** / 2,648 MB (**0.63×**) | **27 / 43** | 1.63× → **0.71×** | **532.3** / 574.1 MB | **18.42 s** / 44.91 s (**0.41×**) | **30 / 43** | 2.07× → **0.77×** |
+| Suite (SF 1.0, 4T) | Rows | Raw Size | Live RAM (J / D) | In-Mem Wins (`J4 < D4`) | In-Mem Geomean *(Base → Opt)* | `.duckj` / `.duckdb` | Disk Ingest (J / D) | Disk Wins (`Pool < D`) | Disk Pool Geomean *(Base → Opt)* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`1brc`** *(Weather Stations, `;` UTF-8)* | `10.00M` | `127.1 MB` | **115 MB** / 225 MB | **4 / 4** | 1.14× → **0.36×** | **21.8** / 29.5 MB | 1.89 s / **1.53 s** (1.24×) | 2 / 4 | 2.58× → **0.72×** |
+| **`h2o`** *(GroupBy `G1` + Join `J1`)* | `11.01M` | `458.6 MB` | **528 MB** / 739 MB | **5 / 11** | 1.25× → **0.83×** | **131.8** / 239.8 MB | **7.10 s** / 17.84 s (**0.40×**) | **7 / 11** | 1.24× → **0.98×** |
+| **`clickbench`** *(Web Analytics `hits`)* | `3.00M` | `682.1 MB` | **327 MB** / 786 MB | **12 / 16** | 2.01× → **0.56×** | 79.1 / **68.3 MB** | **5.33 s** / 6.21 s (**0.86×**) | **10 / 16** | 3.00× → **0.66×** |
+| **`taxi`** *(NYC TLC Rides + 265 Zones)* | `5.00M` | `363.2 MB` | **401 MB** / 549 MB | **3 / 6** | 1.18× → **0.73×** | **70.9** / 80.5 MB | **4.09 s** / 6.08 s (**0.67×**) | **4 / 6** | 1.44× → **0.88×** |
+| **`ssb`** *(Star Schema Flights 1–4)* | `6.23M` | `330.5 MB` | **262 MB** / 345 MB | **5 / 6** | 2.62× → **0.75×** | **91.4** / 158.8 MB | **3.06 s** / 7.65 s (**0.40×**) | **5 / 6** | 2.48× → **0.71×** |
+| **OVERALL (`5` Suites, `14` Tables)** | **`35.24M`** | **`1,961.5 MB`** | **1,634 MB** / 2,644 MB (**0.62×**) | **29 / 43** | 1.63× → **0.64×** | **395.0** / 576.8 MB (**0.68×**) | **21.47 s** / 39.30 s (**0.55×**) | **28 / 43** | 2.07× → **0.77×** |
 
 #### Highlights Across the Open-Source Suites
-- **Pure Java 21 Faster Than Official DuckDB C++ Overall (Both In-Memory & Persistent)**: Across all 43 queries, DuckDBJ wins **27 / 43** in-memory queries (**`0.71×`** geometric mean — **`1.41×` faster** than official DuckDB `v2.0.1` overall; **`2.78×`** self-speedup over our initial open-source baseline) and **30 / 43** persistent queries on the bounded `256 MB` Clock-LRU pool (**`0.77×`** geometric mean — **`1.30×` faster** than official DuckDB on disk; **`1.04×`** even with a `0 MB` streaming pool), while using **37% less live RAM** (`1.68 GB` vs `2.65 GB`) and **7.3% smaller total disk files** (`532.3 MB` `.duckj` vs `574.1 MB` `.duckdb`, ingested **`2.44×` faster**).
-- **One Billion Row Challenge (`1brc`, `10M` rows — `4/4` In-Memory & `4/4` Disk Clean Sweep)**: DuckDBJ sweeps all four queries both in-memory (**`0.39×`** geomean — `2.56×` faster) and on disk (**`0.63×`** Pool geomean), led by `1BRC_Q1` canonical (`40.35 ms` vs `129.51 ms`, **`0.31×`**), `1BRC_Q2` (`38.47 ms` vs `116.23 ms`, **`0.33×`**), `1BRC_Q3` sub-zero scan (`13.02 ms` vs `22.69 ms` mem / `10.34 ms` vs `22.39 ms` disk, **`0.46×`**), and `1BRC_Q4` dictionary-emitting `CASE WHEN` climate bands (`828.96 ms → 51.69 ms` vs `131.16 ms`, **`0.39×`**), while `scale=10` decimal encoding shrinks `.duckj` to **`21.76 MB` (`5.84×`)** vs `.duckdb`'s `29.51 MB`.
-- **ClickBench (`hits`, `3.0M` rows — `11/16` In-Memory & `12/16` Disk Wins)**: **`0.59×`** in-memory geomean and **`0.58×`** disk Pool geomean! Metadata `ZoneMap` aggregates answer `CB_Q00` (`0.27 ms` mem / `0.04 ms` disk) and `CB_Q06` (`0.14 ms` mem / `0.07 ms` disk, **`0.03×`**) with zero I/O; intrinsified AVX2 `BIGINT` filtering cuts `CB_Q19` `70.90 ms → 2.32 ms` (**`0.52×`** mem / **`0.44×`** disk); dictionary-level `LIKE` cuts `CB_Q20` `113.47 ms → 6.17 ms` (**`0.17×`**) and `CB_Q21` `104.29 ms → 16.63 ms` (**`0.45×`**); nullable dictionary filtering & aggregation cuts `CB_Q12` `72.55 ms → 12.54 ms` (**`0.65×`**); and specialized `BIGINT` / `(INT, BIGINT)` aggregation speeds up `CB_Q04` (`4.7×`), `CB_Q08` (`3.2×`), `CB_Q15` (`2.2×`, **`0.75×`**), and `CB_Q09` (`1.8×`).
-- **Star Schema Benchmark (`ssb`, `6.23M` rows — `4/6` In-Memory & `5/6` Disk Wins)**: Equivalence-class domain NDV + `ZoneMap` range selectivity in `Optimizer`, gated dynamic join-filter pushdown, `DIRECT_INT` for `dwdate`, build-side dictionary propagation, zero-copy `ProjectOperator` aliasing, and canonical-dictionary mixed-key aggregation (`sinkDictMixed`) transform SSB from `0/6` (`2.62×`) to **`0.87×` in-memory** (`120.9 ms` total vs DuckDB `134.6 ms`) and **`0.65×` on disk** (`SSB_Q1.3` **`0.80×`** mem / **`0.33×`** disk, `SSB_Q2.1` **`0.66×`**, `SSB_Q3.1` `176.5 ms → 25.0 ms` **`0.76×`**, `SSB_Q4.3` **`0.77×`** mem / **`0.58×`** disk).
-- **NYC TLC Taxi (`5.0M` rows — `4/6` In-Memory & `4/6` Disk Wins)**: **`0.71×`** in-memory (`289.1 ms` total vs DuckDB `296.4 ms`) and **`0.89×`** disk Pool geomean (`TAXI_Q1` **`0.11×`**, `TAXI_Q2` **`0.98×`** mem / **`0.71×`** disk, `TAXI_Q3` LUT year extraction `73.5 ms → 21.3 ms` **`0.93×`** mem / **`0.82×`** disk, `TAXI_Q5` `673.9 ms → 188.1 ms`, `TAXI_Q6` **`0.75×`**).
-- **H2O.ai / DuckDB Labs `db-benchmark` (`11.0M` rows — `1.07×` In-Memory Geomean)**: `H2O_G1` (**`0.18×`**), `H2O_G2` `10K`-group 2-string lookup (`201.8 ms → 60.7 ms`, **`0.49×`**), `H2O_G5` (**`0.80×`** mem / **`0.65×`** disk), and `5M × 1M` `H2O_J5` (**`0.77×`**) all lead official DuckDB, with `H2O_G10` (`10M`-group 6-key string+int hash table) remaining the primary frontier where C++ row-layout aggregation leads.
+- **Pure Java 21 Beats Official DuckDB C++ on Every Single Suite (In-Memory & Persistent)**: Across all 43 queries, DuckDBJ wins **29 / 43** in-memory queries (**`0.64×`** geometric mean — **`1.56×` faster** than official DuckDB `v2.0.1` overall, faster on **all 5 of 5 suites**, with arithmetic 43-query sum `3,216 ms` vs DuckDB `3,136 ms`), **28 / 43** persistent queries on the bounded `256 MB` Clock-LRU pool (**`0.77×`** geometric mean — faster on **all 5 of 5 suites**), and **`0.95×`** geometric mean even with a **`0 MB` streaming pool**! Live RAM is **38% lower** (`1.63 GB` vs `2.64 GB`), total `.duckj` disk footprint is **31.5% smaller** (`395.0 MB` vs `576.8 MB` `.duckdb`, **4.96×** compression vs raw), and persistent disk ingest is **1.83× faster** (`21.5 s` vs `39.3 s`).
+- **One Billion Row Challenge (`1brc`, `10M` rows — `4/4` In-Memory Clean Sweep)**: **`0.36×`** in-memory geomean (`2.78×` faster) and **`0.72×`** disk Pool geomean, led by `1BRC_Q1` (`40.96 ms` vs `141.74 ms`, **`0.29×`**), `1BRC_Q2` (`41.50 ms` vs `128.08 ms`, **`0.32×`**), `1BRC_Q3` (`11.38 ms` vs `22.38 ms`, **`0.51×`**), and `1BRC_Q4` dictionary-emitting `CASE WHEN` (`828.96 ms → 59.81 ms` vs `174.36 ms`, **`0.34×`**), with `scale=10` decimal encoding shrinking `.duckj` to **`21.76 MB` (`5.84×`)** vs `.duckdb`'s `29.51 MB`.
+- **H2O.ai / DuckDB Labs `db-benchmark` (`11.0M` rows — `0.83×` In-Memory & `0.98×` Disk Pool)**: Frontier Sprint flipped `h2o` from `1.07×`/`1.25×` to faster than DuckDB C++ on both memory and disk! Streaming `AggOutputSource → parallel StreamingTopNSink` + 128-way pre-hashed radix aggregation cut `5M`-group `H2O_G10_6key_all` **2.89×** (`3,409 ms → 1,177.8 ms` mem; `3,475 ms → 1,379.4 ms` disk); raising `MAX_DICT_SIZE` to `8,192` + lazy `O(1)` `probeDictMatch` caching cut `H2O_J4_medium_varchar` **4.75×** in-memory (`127.0 ms → 26.83 ms` vs `83.89 ms`, **`0.32×`**) and **6.54×** on disk (`140.9 ms → 21.58 ms` vs `41.38 ms`, **`0.52×`**); and pure-Java **FSST** + 8K dictionaries shrank `h2o.duckj` from `223.9 MB` down to **`131.8 MB`** (**45% smaller** than `.duckdb`'s `239.8 MB`, ingested **2.5× faster**!).
+- **ClickBench (`hits`, `3.0M` rows — `12/16` In-Memory & `10/16` Disk Wins)**: **`0.56×`** in-memory geomean and **`0.66×`** disk Pool geomean (`0.82×` 0 MB streaming)! Metadata `ZoneMap` aggregates answer `CB_Q00` (`0.43 ms` mem / `0.10 ms` disk) and `CB_Q06` (`0.14 ms` mem / `0.07 ms` disk, **`0.04×`**); AVX2 `BIGINT` filtering cuts `CB_Q19` to `2.11 ms` (**`0.52×`** mem / **`0.34×`** disk); dictionary-level `LIKE` runs `CB_Q20` in `4.36 ms` (**`0.11×`**) and `CB_Q21` in `15.03 ms` (**`0.38×`**); `CB_Q04` (`0.88×`), `CB_Q12` (`0.70×`), `CB_Q15` (`0.80×`), and `CB_Q36` (`0.55×`) all lead DuckDB C++, while `BIGINT` FoR bit-packing shrank `clickbench.duckj` `94.5 MB → 79.1 MB`.
+- **Star Schema Benchmark (`ssb`, `6.23M` rows — `5/6` In-Memory & `5/6` Disk Wins)**: **`0.75×`** in-memory (`116.9 ms` total vs DuckDB `147.7 ms`) and **`0.71×`** disk Pool geomean (`SSB_Q1.1` **`0.95×`**, `SSB_Q1.3` **`0.64×`** mem / **`0.47×`** disk, `SSB_Q2.1` **`0.70×`**, `SSB_Q3.1` **`0.60×`** mem / **`0.55×`** disk, `SSB_Q4.3` **`0.64×`**), with `.duckj` at **`91.4 MB`** (**42% smaller** than `.duckdb`'s `158.8 MB`).
+- **NYC TLC Taxi (`5.0M` rows — `0.73×` In-Memory & `0.88×` Disk Pool)**: `BIGINT` FoR bit-packing shrank `taxi.duckj` from `99.0 MB` down to **`70.9 MB` (`5.12×`)** — **12% smaller** than `.duckdb`'s `80.5 MB`, while `TAXI_Q1` (**`0.12×`**), `TAXI_Q3` (**`0.92×`**), and `TAXI_Q6` (**`0.74×`** mem / **`0.55×`** disk) lead DuckDB C++.
 
 ---
 
 ## Correctness & Test Suite
 
-`mvn test` executes **25 JUnit 5 test suites** verified against real DuckDB C++:
-- **`SqlAndEngineUnitTest` (11 tests)**: Date math & implicit `'YYYY-MM-DD'` literal coercion, SIMD vs. scalar parity, SQL planner/`EXPLAIN`, derived tables, `COUNT(DISTINCT ...)` (including mixed distinct + non-distinct rollups) & positional `GROUP BY` ordinals, all 32 SIMD bit-unpacking bit-widths (`0..31` int + `1..42` bit-exact decimal doubles), `.duckj` round-trip, `DIRECT_INT` fallback, bounded Clock-LRU eviction & scan-resistant admission, and high-cardinality mixed-`NULL` 64-way radix aggregation.
+`mvn test` executes **28 JUnit 5 test suites** verified against real DuckDB C++:
+- **`SqlAndEngineUnitTest` (14 tests)**: Date math & implicit `'YYYY-MM-DD'` literal coercion, SIMD vs. scalar parity, SQL planner/`EXPLAIN`, derived tables, `COUNT(DISTINCT ...)` (including mixed distinct + non-distinct rollups) & positional `GROUP BY` ordinals, all 32 SIMD bit-unpacking bit-widths (`0..31` int + `1..56` `BIGINT` FoR + `1..42` bit-exact decimal doubles), pure-Java **FSST** round-trip (empty/binary/`0xFF`/UTF-8/URLs/NULLs/high-entropy fallback), `.duckj` round-trip, `DIRECT_INT` fallback, 8K probe-dictionary join cache (`0`/`1`/multi-match) & streaming parallel TopN parity, bounded Clock-LRU eviction & scan-resistant admission, and high-cardinality mixed-`NULL` radix aggregation.
 - **`DuckDbCrossCheckTest`**: 44 multi-mode (`1T`/`4T`, scalar/SIMD) TPC-H SF 0.05 parity checks.
 - **`OpenSourceBenchmarksCrossCheckTest`**: **215 multi-mode (`1T`/`4T`, scalar/SIMD + `.duckj` streaming) parity checks** across all 43 queries in **1BRC**, **H2O `db-benchmark`**, **ClickBench**, **NYC TLC Taxi**, and **Star Schema Benchmark**.
 - **`SqlLogicSuiteTest` (11 suites × 4 modes)**: Curated DuckDB SQLLogicTest `.test` files covering aggregates, `GROUP BY` aliases & `NULL`s, 3-valued logic filters, inner/outer/edge-case joins, `ORDER BY`/`LIMIT`/`NULLS FIRST|LAST`, and expressions/`DISTINCT`.
@@ -368,7 +368,7 @@ Measured via post-GC JVM heap delta vs. DuckDB's `SELECT SUM(memory_usage_bytes)
 ## Honest Scope & Future Work
 
 DuckDBJ is an analytical engine prototype focused on core columnar execution and storage. Areas where full DuckDB C++ still leads:
-- **Ultra-high-cardinality multi-key row-layout aggregation (`H2O_G10`, `CB_Q09`)**: Packing multi-column `GROUP BY` keys (especially wide `VARCHAR + INT` tuples with millions of distinct groups) into contiguous fixed-stride row blocks with inline prefix bytes (`4–12 B`) would reduce pointer chasing and GC pressure on 10M-group workloads (`H2O_G10`) and multi-aggregate `COUNT(DISTINCT)` rollups (`CB_Q09`).
-- **FSST unique-string compression**: Adding **FSST** string compression to `ColumnCodec` would close the disk-size gap on unique/long-string datasets (`ClickBench` `hits` `94.5 MB` vs `68.5 MB`, `W5`/`W6` unique strings) and accelerate high-cardinality string joins (`H2O_J4`).
+- **Contiguous row-layout hash aggregation (`H2O_G10` `1.62×`, `CB_Q09` `2.38×`)**: While streaming `AggOutputSource → StreamingTopNSink` + 128-way pre-hashed radix aggregation cut `H2O_G10` nearly 3×, packing wide multi-column `GROUP BY` tuples with inline 4–12 byte string prefixes into contiguous row blocks would further close the remaining gap on 5M–10M-group workloads and multi-aggregate `COUNT(DISTINCT)` rollups.
+- **General floating-point compression (`ALP`) & entropy coding**: `.duckj` already beats `.duckdb` in total file size by 31.5% across the 5 open-source suites (and by 45–47% on `h2o` and `W5`), while DuckDB's `ALP`/`ALPRD` and `ZSTD` still win on arbitrary non-decimal floats (`W1`) and dictionary-heavy `clickbench` (`68.3 MB` vs `79.1 MB`).
 - **SQL & ecosystem surface**: Outer joins in SQL parser, window functions, CTEs (`WITH`), correlated subqueries, `UPDATE`/`DELETE`/MVCC transactions, JDBC driver wrapper, and Parquet/Arrow readers.
 

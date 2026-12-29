@@ -54,9 +54,11 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
         final int[] matchProbe = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         int matchCount = 0;
 
-        // Per-dictionary probe cache for STR_KEY joins
+        // Per-dictionary probe cache for STR_KEY joins (-2=unresolved, -1=no match, >=0=unique build row, -3=multi-match)
         byte[][] lastProbeDict;
+        int lastProbeDictSize;
         long[] probeDictHashes;
+        int[] probeDictMatch;
 
         ProbeState(HashJoinTable ht, DataChunk out, SelectionVector selScratch, boolean simd) {
             this.ht = ht;
@@ -445,22 +447,63 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                     if (sv.isDictionaryEncoded) {
                         byte[][] pd = sv.dictValues;
                         int ds = sv.dictSize;
-                        if (lastProbeDict != pd || probeDictHashes == null || probeDictHashes.length < ds) {
-                            long[] dh = new long[ds];
-                            for (int d = 0; d < ds; d++) {
-                                dh[d] = StringColumnVector.hashBytes(pd[d], 0, pd[d].length);
+                        if (lastProbeDict != pd || lastProbeDictSize != ds
+                                || probeDictMatch == null || probeDictMatch.length < ds) {
+                            if (probeDictMatch == null || probeDictMatch.length < ds) {
+                                probeDictMatch = new int[ds];
+                                probeDictHashes = new long[ds];
                             }
-                            probeDictHashes = dh;
+                            java.util.Arrays.fill(probeDictMatch, 0, ds, -2);
                             lastProbeDict = pd;
+                            lastProbeDictSize = ds;
                         }
                         int[] codes = sv.dictCodes;
                         long[] dh = probeDictHashes;
+                        int[] dm = probeDictMatch;
                         for (int i = 0; i < n; i++) {
                             int pr = idx != null ? idx[i] : i;
                             if (!probeAllValid && !sv.validity.isValid(pr)) continue;
                             int code = codes[pr];
+                            int cached = dm[code];
+                            if (cached >= 0) {
+                                mb[matchCount] = cached;
+                                mp[matchCount] = pr;
+                                if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                    flushBatch(probe, next);
+                                }
+                                continue;
+                            }
+                            if (cached == -1) continue;
+                            if (cached == -2) {
+                                byte[] pb = pd[code];
+                                int plen = pb.length;
+                                long h = StringColumnVector.hashBytes(pb, 0, plen);
+                                dh[code] = h;
+                                if (bloom && !ht.probeBloomLong(h)) {
+                                    dm[code] = -1;
+                                    continue;
+                                }
+                                int firstMatch = -1;
+                                int cnt = 0;
+                                int br = head[((int) h) & mask];
+                                while (br != -1) {
+                                    if (bHashes[br] == h && bLen[br] == plen
+                                            && java.util.Arrays.equals(bBytes, bOff[br], bOff[br] + plen, pb, 0, plen)) {
+                                        if (cnt == 0) firstMatch = br;
+                                        cnt++;
+                                        mb[matchCount] = br;
+                                        mp[matchCount] = pr;
+                                        if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                            flushBatch(probe, next);
+                                        }
+                                    }
+                                    br = nextArr[br];
+                                }
+                                dm[code] = (cnt == 0) ? -1 : (cnt == 1 ? firstMatch : -3);
+                                continue;
+                            }
+                            // cached == -3: multiple build rows match this probe dictionary entry
                             long h = dh[code];
-                            if (bloom && !ht.probeBloomLong(h)) continue;
                             byte[] pb = pd[code];
                             int plen = pb.length;
                             int br = head[((int) h) & mask];

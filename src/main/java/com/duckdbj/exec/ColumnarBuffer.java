@@ -342,16 +342,97 @@ public final class ColumnarBuffer {
                 }
                 case VARCHAR -> {
                     StringColumnVector sv = (StringColumnVector) v;
-                    for (int i = 0; i < cnt; i++) {
-                        int r = rowIndices[off + i];
-                        if (!allValid && !sv.validity.isValid(r)) {
-                            setNull(c, base + i);
-                            strOffsets[c][base + i] = strBytesUsed[c];
-                            strLengths[c][base + i] = 0;
+                    int[] dstOff = strOffsets[c];
+                    int[] dstLen = strLengths[c];
+                    int pos = strBytesUsed[c];
+                    if (sv.isDictionaryEncoded) {
+                        byte[][] dv = sv.dictValues;
+                        int[] codes = sv.dictCodes;
+                        int addBytes = 0;
+                        if (allValid) {
+                            for (int i = 0; i < cnt; i++) addBytes += dv[codes[rowIndices[off + i]]].length;
                         } else {
-                            appendStringRaw(c, base + i, sv.getBytesRef(r), sv.getOffset(r), sv.getLength(r));
+                            for (int i = 0; i < cnt; i++) {
+                                int r = rowIndices[off + i];
+                                if (sv.validity.isValid(r)) addBytes += dv[codes[r]].length;
+                            }
+                        }
+                        byte[] dst = strBytes[c];
+                        if (pos + addBytes > dst.length) {
+                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, dst.length * 2));
+                            strBytes[c] = dst;
+                        }
+                        if (allValid) {
+                            for (int i = 0; i < cnt; i++) {
+                                byte[] sb = dv[codes[rowIndices[off + i]]];
+                                int l = sb.length;
+                                System.arraycopy(sb, 0, dst, pos, l);
+                                dstOff[base + i] = pos;
+                                dstLen[base + i] = l;
+                                pos += l;
+                            }
+                        } else {
+                            for (int i = 0; i < cnt; i++) {
+                                int r = rowIndices[off + i];
+                                if (!sv.validity.isValid(r)) {
+                                    setNull(c, base + i);
+                                    dstOff[base + i] = pos;
+                                    dstLen[base + i] = 0;
+                                } else {
+                                    byte[] sb = dv[codes[r]];
+                                    int l = sb.length;
+                                    System.arraycopy(sb, 0, dst, pos, l);
+                                    dstOff[base + i] = pos;
+                                    dstLen[base + i] = l;
+                                    pos += l;
+                                }
+                            }
+                        }
+                    } else {
+                        byte[] srcB = sv.bytes;
+                        int[] srcOff = sv.offsets;
+                        int[] srcLen = sv.lengths;
+                        int addBytes = 0;
+                        if (allValid) {
+                            for (int i = 0; i < cnt; i++) addBytes += srcLen[rowIndices[off + i]];
+                        } else {
+                            for (int i = 0; i < cnt; i++) {
+                                int r = rowIndices[off + i];
+                                if (sv.validity.isValid(r)) addBytes += srcLen[r];
+                            }
+                        }
+                        byte[] dst = strBytes[c];
+                        if (pos + addBytes > dst.length) {
+                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, dst.length * 2));
+                            strBytes[c] = dst;
+                        }
+                        if (allValid) {
+                            for (int i = 0; i < cnt; i++) {
+                                int r = rowIndices[off + i];
+                                int l = srcLen[r];
+                                System.arraycopy(srcB, srcOff[r], dst, pos, l);
+                                dstOff[base + i] = pos;
+                                dstLen[base + i] = l;
+                                pos += l;
+                            }
+                        } else {
+                            for (int i = 0; i < cnt; i++) {
+                                int r = rowIndices[off + i];
+                                if (!sv.validity.isValid(r)) {
+                                    setNull(c, base + i);
+                                    dstOff[base + i] = pos;
+                                    dstLen[base + i] = 0;
+                                } else {
+                                    int l = srcLen[r];
+                                    System.arraycopy(srcB, srcOff[r], dst, pos, l);
+                                    dstOff[base + i] = pos;
+                                    dstLen[base + i] = l;
+                                    pos += l;
+                                }
+                            }
                         }
                     }
+                    strBytesUsed[c] = pos;
                 }
             }
         }
@@ -377,16 +458,31 @@ public final class ColumnarBuffer {
                     case BOOLEAN -> System.arraycopy(boolCols[c], offset, ((BooleanColumnVector) chunk.vectors[c]).data, 0, len);
                     case VARCHAR -> {
                         StringColumnVector sv = (StringColumnVector) chunk.vectors[c];
-                        for (int i = 0; i < len; i++) {
-                            if (!isValid(c, offset + i)) {
-                                sv.validity.setNull(i, sv.capacity);
-                            } else {
-                                sv.setString(i, strBytes[c], strOffsets[c][offset + i], strLengths[c][offset + i]);
+                        if (nullBits[c] == null) {
+                            int baseOff = strOffsets[c][offset];
+                            int endIdx = offset + len - 1;
+                            int sliceLen = (strOffsets[c][endIdx] + strLengths[c][endIdx]) - baseOff;
+                            sv.ensureByteCapacity(sliceLen);
+                            System.arraycopy(strBytes[c], baseOff, sv.bytes, 0, sliceLen);
+                            int[] so = strOffsets[c], sl = strLengths[c];
+                            int[] vo = sv.offsets, vl = sv.lengths;
+                            for (int i = 0; i < len; i++) {
+                                vo[i] = so[offset + i] - baseOff;
+                                vl[i] = sl[offset + i];
+                            }
+                            sv.bytesUsed = sliceLen;
+                        } else {
+                            for (int i = 0; i < len; i++) {
+                                if (!isValid(c, offset + i)) {
+                                    sv.validity.setNull(i, sv.capacity);
+                                } else {
+                                    sv.setString(i, strBytes[c], strOffsets[c][offset + i], strLengths[c][offset + i]);
+                                }
                             }
                         }
                     }
                 }
-                if (nullBits[c] != null) {
+                if (nullBits[c] != null && types[c] != DataType.VARCHAR) {
                     for (int i = 0; i < len; i++) {
                         if (!isValid(c, offset + i)) {
                             chunk.vectors[c].validity.setNull(i, chunk.vectors[c].capacity);

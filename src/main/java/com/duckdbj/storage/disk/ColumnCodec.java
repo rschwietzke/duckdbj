@@ -14,10 +14,12 @@ import java.util.Map;
  * Encodings:
  *  - CONSTANT (0): 0-byte payload when all rows are non-null and equal
  *  - FOR_BITPACK (1): Frame-of-Reference + bit-packing for INTEGER/DATE
- *  - DOUBLE_DECIMAL_BITPACK (2): Bit-exact scaled decimal (scale=1 or 100) + FoR + bit-packing for DOUBLE
+ *  - DOUBLE_DECIMAL_BITPACK (2): Bit-exact scaled decimal (scale=1, 10, or 100) + FoR + bit-packing for DOUBLE
  *  - DICT_BITPACK (3): Dictionary UTF-8 table + bit-packed codes for low-cardinality VARCHAR
  *  - FLAT_STRING (4): Bit-packed lengths + raw concatenated UTF-8 bytes for high-cardinality VARCHAR
  *  - RAW (5): Little-endian raw primitive array + optional null bitset
+ *  - FOR_LONG_BITPACK (6): Frame-of-Reference + bit-packing for BIGINT (bw <= 56)
+ *  - FSST_STRING (7): Bit-packed lengths + FSST-compressed UTF-8 stream for high-cardinality VARCHAR
  */
 public final class ColumnCodec {
     public static final byte TAG_CONSTANT = 0;
@@ -26,6 +28,8 @@ public final class ColumnCodec {
     public static final byte TAG_DICT_BITPACK = 3;
     public static final byte TAG_FLAT_STRING = 4;
     public static final byte TAG_RAW = 5;
+    public static final byte TAG_FOR_LONG_BITPACK = 6;
+    public static final byte TAG_FSST_STRING = 7;
 
     public record EncodedBlock(byte tag, byte[] bytes) {}
 
@@ -75,6 +79,24 @@ public final class ColumnCodec {
         ZoneMap zm = seg.zoneMap;
         if (!hasNulls && zm.validCount == n && zm.minLong == zm.maxLong) {
             return new EncodedBlock(TAG_CONSTANT, new byte[0]);
+        }
+        if (!hasNulls && zm.validCount == n) {
+            long range = zm.maxLong - zm.minLong;
+            boolean overflow = (zm.maxLong >= 0 && zm.minLong < 0 && range < 0);
+            if (!overflow) {
+                int bw = bitWidth(range);
+                if (bw <= 56) {
+                    int words = packedLongWords(n, bw);
+                    int compSize = 8 + 1 + words * 8;
+                    if (compSize < n * 8) {
+                        ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                        bb.putLong(zm.minLong);
+                        bb.put((byte) bw);
+                        packLongDeltas(seg.longData, n, zm.minLong, bw, bb);
+                        return new EncodedBlock(TAG_FOR_LONG_BITPACK, bb.array());
+                    }
+                }
+            }
         }
         int nullLen = hasNulls ? seg.nullBits.length * 8 : 0;
         ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + n * 8).order(ByteOrder.LITTLE_ENDIAN);
@@ -195,20 +217,38 @@ public final class ColumnCodec {
             return new EncodedBlock(TAG_DICT_BITPACK, bb.array());
         } else {
             int maxLen = 0;
+            int rawBytesLen = 0;
             for (int i = 0; i < n; i++) {
-                if (seg.stringLengths[i] > maxLen) maxLen = seg.stringLengths[i];
+                int len = seg.stringLengths[i];
+                if (len > maxLen) maxLen = len;
+                int end = seg.stringOffsets[i] + len;
+                if (end > rawBytesLen) rawBytesLen = end;
             }
             int bw = bitWidth(maxLen);
             int words = packedLongWords(n, bw);
-            int rawBytesLen = seg.stringBytes.length;
             int nullLen = hasNulls ? seg.nullBits.length * 8 : 0;
+
+            // Try FSST compression when high-cardinality UTF-8 stream compresses by >= 12%
+            byte[] fsstBlock = FsstCodec.encodeIfBeneficial(seg.stringBytes, 0, rawBytesLen, 0.88);
+            if (fsstBlock != null) {
+                ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + 1 + words * 8 + 4 + 4 + fsstBlock.length)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+                writeNullBits(bb, seg.nullBits);
+                bb.put((byte) bw);
+                packIntDeltas(seg.stringLengths, n, 0, bw, bb);
+                bb.putInt(rawBytesLen);
+                bb.putInt(fsstBlock.length);
+                bb.put(fsstBlock);
+                return new EncodedBlock(TAG_FSST_STRING, bb.array());
+            }
+
             ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + 1 + words * 8 + 4 + rawBytesLen)
                     .order(ByteOrder.LITTLE_ENDIAN);
             writeNullBits(bb, seg.nullBits);
             bb.put((byte) bw);
             packIntDeltas(seg.stringLengths, n, 0, bw, bb);
             bb.putInt(rawBytesLen);
-            bb.put(seg.stringBytes);
+            bb.put(seg.stringBytes, 0, rawBytesLen);
             return new EncodedBlock(TAG_FLAT_STRING, bb.array());
         }
     }
@@ -268,6 +308,13 @@ public final class ColumnCodec {
                 com.duckdbj.vector.SimdKernels.unpackIntBitpack(raw, bb.position(), rawLen, rowCount, min, bw, out, simd);
                 yield ColumnSegment.ofInt(type, out, rowCount, zm, null);
             }
+            case TAG_FOR_LONG_BITPACK -> {
+                long min = bb.getLong();
+                int bw = bb.get() & 0xFF;
+                long[] out = scratch != null ? scratch.ensureLong(rowCount) : new long[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackLongBitpack(raw, bb.position(), rawLen, rowCount, min, bw, out, simd);
+                yield ColumnSegment.ofLong(out, rowCount, zm, null);
+            }
             case TAG_DOUBLE_DECIMAL_BITPACK -> {
                 long min = bb.getLong();
                 double dScale = bb.getInt();
@@ -310,6 +357,27 @@ public final class ColumnCodec {
                 int bytesLen = bb.getInt();
                 byte[] bytes = scratch != null ? scratch.ensureStrBytes(bytesLen) : new byte[bytesLen];
                 bb.get(bytes, 0, bytesLen);
+                yield ColumnSegment.ofFlatString(bytes, offsets, lengths, rowCount, zm, nullBits);
+            }
+            case TAG_FSST_STRING -> {
+                long[] nullBits = readNullBits(bb);
+                int bw = bb.get() & 0xFF;
+                int[] lengths = scratch != null ? scratch.ensureStrLengths(rowCount) : new int[rowCount];
+                int packedBytes = packedLongWords(rowCount, bw) * 8;
+                int packStart = bb.position();
+                com.duckdbj.vector.SimdKernels.unpackIntBitpack(
+                        raw, packStart, packStart + packedBytes, rowCount, 0, bw, lengths, simd);
+                bb.position(packStart + packedBytes);
+                int[] offsets = scratch != null ? scratch.ensureStrOffsets(rowCount) : new int[rowCount];
+                int pos = 0;
+                for (int i = 0; i < rowCount; i++) {
+                    offsets[i] = pos;
+                    pos += lengths[i];
+                }
+                int rawBytesLen = bb.getInt();
+                int fsstLen = bb.getInt();
+                byte[] bytes = scratch != null ? scratch.ensureStrBytes(rawBytesLen) : new byte[rawBytesLen + 8];
+                FsstCodec.decode(raw, bb.position(), fsstLen, bytes, rawBytesLen);
                 yield ColumnSegment.ofFlatString(bytes, offsets, lengths, rowCount, zm, nullBits);
             }
             case TAG_RAW -> {
@@ -377,6 +445,26 @@ public final class ColumnCodec {
         }
     }
 
+    private static void packLongDeltas(long[] data, int n, long min, int bw, ByteBuffer bb) {
+        if (bw == 0) return;
+        long cur = 0;
+        int bitPos = 0;
+        long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
+        for (int i = 0; i < n; i++) {
+            long delta = (data[i] - min) & mask;
+            cur |= (delta << bitPos);
+            bitPos += bw;
+            if (bitPos >= 64) {
+                bb.putLong(cur);
+                bitPos -= 64;
+                cur = (bitPos == 0) ? 0L : (delta >>> (bw - bitPos));
+            }
+        }
+        if (bitPos > 0) {
+            bb.putLong(cur);
+        }
+    }
+
     private static void writeNullBits(ByteBuffer bb, long[] nullBits) {
         if (nullBits == null) {
             bb.putInt(0);
@@ -402,6 +490,8 @@ public final class ColumnCodec {
             case TAG_DICT_BITPACK -> "DICT_BITPACK";
             case TAG_FLAT_STRING -> "FLAT_STRING";
             case TAG_RAW -> "RAW";
+            case TAG_FOR_LONG_BITPACK -> "FOR_LONG_BITPACK";
+            case TAG_FSST_STRING -> "FSST_STRING";
             default -> "UNKNOWN(" + tag + ")";
         };
     }

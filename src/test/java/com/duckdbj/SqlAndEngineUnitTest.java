@@ -196,14 +196,22 @@ class SqlAndEngineUnitTest {
         assertArrayEquals(dictSeg.dictCodes, dec.dictCodes);
         assertEquals(dictSeg.findDictCode("ASIA"), dec.findDictCode("ASIA"));
 
-        // 6. FLAT_STRING (> 4096 distinct values)
-        var flb = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.VARCHAR, n);
-        for (int i = 0; i < n; i++) flb.appendString("unique_val_" + i);
+        // 6. FLAT_STRING (> MAX_DICT_SIZE=8192 distinct high-entropy values that stay FLAT_STRING)
+        int nFlat = 9000;
+        var flb = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.VARCHAR, nFlat);
+        java.util.Random flatRnd = new java.util.Random(12345L);
+        byte[] tmpChars = new byte[12];
+        for (int i = 0; i < nFlat; i++) {
+            for (int k = 0; k < tmpChars.length; k++) {
+                tmpChars[k] = (byte) (33 + flatRnd.nextInt(94));
+            }
+            flb.appendString(tmpChars, 0, tmpChars.length);
+        }
         var flatSeg = flb.build();
         assertFalse(flatSeg.isDictionaryEncoded);
         enc = com.duckdbj.storage.disk.ColumnCodec.encode(flatSeg);
         assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_FLAT_STRING, enc.tag());
-        dec = com.duckdbj.storage.disk.ColumnCodec.decode(flatSeg.type, n, flatSeg.zoneMap, enc.tag(), enc.bytes());
+        dec = com.duckdbj.storage.disk.ColumnCodec.decode(flatSeg.type, nFlat, flatSeg.zoneMap, enc.tag(), enc.bytes());
         assertArrayEquals(flatSeg.stringLengths, dec.stringLengths);
         assertArrayEquals(flatSeg.stringOffsets, dec.stringOffsets);
         assertArrayEquals(flatSeg.stringBytes, dec.stringBytes);
@@ -540,5 +548,191 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testFsstCodecRoundTripAndColumnCodec() {
+        // 1. Edge cases: empty, 1-byte, binary with 0x00 and 0xFF, UTF-8
+        byte[][] edgeCases = {
+                new byte[0],
+                new byte[]{42},
+                new byte[]{(byte) 0xFF, 0x00, (byte) 0xFF, (byte) 0xFF, 0x01, 0x00},
+                "héllo🚀world—日本語—0xFF".getBytes(java.nio.charset.StandardCharsets.UTF_8)
+        };
+        for (byte[] raw : edgeCases) {
+            byte[] comp = com.duckdbj.storage.disk.FsstCodec.encode(raw, 0, raw.length);
+            byte[] outPadded = new byte[raw.length + 8];
+            assertEquals(raw.length, com.duckdbj.storage.disk.FsstCodec.decode(comp, 0, comp.length, outPadded, raw.length));
+            assertArrayEquals(raw, java.util.Arrays.copyOf(outPadded, raw.length));
+
+            byte[] outExact = new byte[raw.length];
+            assertEquals(raw.length, com.duckdbj.storage.disk.FsstCodec.decode(comp, 0, comp.length, outExact, raw.length));
+            assertArrayEquals(raw, outExact);
+        }
+
+        // 2. High-entropy random bytes should fall back (encodeIfBeneficial returns null)
+        byte[] rnd = new byte[8192];
+        new java.util.Random(42).nextBytes(rnd);
+        assertNull(com.duckdbj.storage.disk.FsstCodec.encodeIfBeneficial(rnd, 0, rnd.length, 0.88));
+
+        // 3. ColumnSegment -> ColumnCodec TAG_FSST_STRING round-trip (patterned IDs + URLs + NULLs)
+        int rows = 10_000; // > MAX_DICT_SIZE (8192) so flat string -> FSST
+        com.duckdbj.storage.ColumnSegment.Builder b =
+                new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.VARCHAR, rows);
+        String[] expected = new String[rows];
+        for (int i = 0; i < rows; i++) {
+            if (i % 500 == 0) {
+                b.appendNull();
+                expected[i] = null;
+            } else {
+                String s = "https://shop.example.com/item/id" + String.format("%09d", i) + "?ref=search";
+                b.appendString(s);
+                expected[i] = s;
+            }
+        }
+        com.duckdbj.storage.ColumnSegment seg = b.build();
+        assertFalse(seg.isDictionaryEncoded);
+        var enc = com.duckdbj.storage.disk.ColumnCodec.encode(seg);
+        assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_FSST_STRING, enc.tag());
+        assertTrue(enc.bytes().length < seg.stringBytes.length * 0.70,
+                "Expected FSST to achieve >30% compression on URLs, got " + enc.bytes().length + " vs " + seg.stringBytes.length);
+
+        com.duckdbj.storage.ColumnSegment.DecodeScratch scratch = new com.duckdbj.storage.ColumnSegment.DecodeScratch();
+        for (boolean useScratch : new boolean[]{false, true}) {
+            com.duckdbj.storage.ColumnSegment dec = com.duckdbj.storage.disk.ColumnCodec.decode(
+                    com.duckdbj.types.DataType.VARCHAR, rows, seg.zoneMap, enc.tag(), enc.bytes(), enc.bytes().length,
+                    useScratch ? scratch : null, true);
+            for (int i = 0; i < rows; i++) {
+                boolean valid = dec.nullBits == null || ((dec.nullBits[i >>> 6] & (1L << (i & 63))) != 0);
+                if (expected[i] == null) {
+                    assertFalse(valid, "Row " + i + " should be NULL");
+                } else {
+                    assertTrue(valid);
+                    String actual = new String(dec.stringBytes, dec.stringOffsets[i], dec.stringLengths[i],
+                            java.nio.charset.StandardCharsets.UTF_8);
+                    assertEquals(expected[i], actual, "Mismatch at row " + i);
+                }
+            }
+        }
+    }
+
+    @Test
+    void testBigintForBitpackRoundTripAndEdgeCases() {
+        int n = 5000;
+        long[][] datasets = {
+                // bw ~ 13 (SIMD path) with large 64-bit base
+                java.util.stream.LongStream.range(0, n).map(i -> 4_000_000_000_000_000_000L + (i * 3) % 7000).toArray(),
+                // bw ~ 40 (VarHandle 4x path) with negative base
+                java.util.stream.LongStream.range(0, n).map(i -> -500_000_000_000L + i * 200_000_000L).toArray(),
+                // bw = 56 (max FoR width)
+                java.util.stream.LongStream.range(0, n).map(i -> (i % 2 == 0) ? 0L : ((1L << 56) - 1L)).toArray(),
+                // overflow range -> must fall back to TAG_RAW cleanly
+                java.util.stream.LongStream.range(0, n).map(i -> (i % 2 == 0) ? Long.MIN_VALUE : Long.MAX_VALUE).toArray()
+        };
+        byte[] expectedTags = {
+                com.duckdbj.storage.disk.ColumnCodec.TAG_FOR_LONG_BITPACK,
+                com.duckdbj.storage.disk.ColumnCodec.TAG_FOR_LONG_BITPACK,
+                com.duckdbj.storage.disk.ColumnCodec.TAG_FOR_LONG_BITPACK,
+                com.duckdbj.storage.disk.ColumnCodec.TAG_RAW
+        };
+
+        com.duckdbj.storage.ColumnSegment.DecodeScratch scratch = new com.duckdbj.storage.ColumnSegment.DecodeScratch();
+        for (int d = 0; d < datasets.length; d++) {
+            long[] vals = datasets[d];
+            com.duckdbj.storage.ColumnSegment.Builder b =
+                    new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.BIGINT, n);
+            for (long v : vals) b.appendLong(v);
+            com.duckdbj.storage.ColumnSegment seg = b.build();
+            var enc = com.duckdbj.storage.disk.ColumnCodec.encode(seg);
+            assertEquals(expectedTags[d], enc.tag(), "Unexpected tag for dataset " + d);
+
+            for (boolean simd : new boolean[]{false, true}) {
+                for (boolean useScratch : new boolean[]{false, true}) {
+                    com.duckdbj.storage.ColumnSegment dec = com.duckdbj.storage.disk.ColumnCodec.decode(
+                            com.duckdbj.types.DataType.BIGINT, n, seg.zoneMap, enc.tag(), enc.bytes(), enc.bytes().length,
+                            useScratch ? scratch : null, simd);
+                    for (int i = 0; i < n; i++) {
+                        assertEquals(vals[i], dec.longData[i],
+                                "Mismatch dataset=" + d + " simd=" + simd + " row=" + i);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void testStreamingTopNAndProbeDictJoinCacheParity() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddlProbe = "CREATE TABLE p_dict (k VARCHAR, g1 INTEGER, v DOUBLE)";
+            String ddlBuild = "CREATE TABLE b_dict (k VARCHAR, payload VARCHAR, w BIGINT)";
+            db.execute(ddlProbe);
+            db.execute(ddlBuild);
+            st.execute(ddlProbe);
+            st.execute(ddlBuild);
+
+            // Populate 5,000 distinct probe keys (> 4096, <= 8192) across 30,000 rows -> 8K dictionary
+            var pApp = db.catalog().require("p_dict").appender();
+            var bApp = db.catalog().require("b_dict").appender();
+            try (java.sql.PreparedStatement psP = conn.prepareStatement("INSERT INTO p_dict VALUES (?, ?, ?)");
+                 java.sql.PreparedStatement psB = conn.prepareStatement("INSERT INTO b_dict VALUES (?, ?, ?)")) {
+                // Build side: keys 0..2999 unique, keys 3000..3199 duplicated twice (multi-match -3), keys 3200..4999 missing (-1)
+                for (int k = 0; k < 3200; k++) {
+                    String ks = String.format("id%06d", k);
+                    String pay = "pay_" + (k % 100);
+                    long w = 1000L + k;
+                    bApp.beginRow(); bApp.appendString(0, ks); bApp.appendString(1, pay); bApp.appendLong(2, w); bApp.endRow();
+                    psB.setString(1, ks); psB.setString(2, pay); psB.setLong(3, w); psB.addBatch();
+                    if (k >= 3000) {
+                        bApp.beginRow(); bApp.appendString(0, ks); bApp.appendString(1, pay + "_dup"); bApp.appendLong(2, w + 10); bApp.endRow();
+                        psB.setString(1, ks); psB.setString(2, pay + "_dup"); psB.setLong(3, w + 10); psB.addBatch();
+                    }
+                }
+                bApp.commit();
+                psB.executeBatch();
+
+                for (int i = 0; i < 30_000; i++) {
+                    int k = i % 5000;
+                    String ks = String.format("id%06d", k);
+                    int g1 = i % 200;
+                    double v = (i % 97 == 0) ? Double.NaN : (i % 1000) * 0.25;
+                    pApp.beginRow();
+                    if (i % 1000 == 0) pApp.appendNull(0); else pApp.appendString(0, ks);
+                    pApp.appendInt(1, g1);
+                    if (i % 97 == 0) pApp.appendNull(2); else pApp.appendDouble(2, v);
+                    pApp.endRow();
+
+                    if (i % 1000 == 0) psP.setNull(1, java.sql.Types.VARCHAR); else psP.setString(1, ks);
+                    psP.setInt(2, g1);
+                    if (i % 97 == 0) psP.setNull(3, java.sql.Types.DOUBLE); else psP.setDouble(3, v);
+                    psP.addBatch();
+                    if (i % 5000 == 4999) psP.executeBatch();
+                }
+                pApp.commit();
+                psP.executeBatch();
+            }
+
+            // Confirm p_dict.k is dictionary encoded thanks to MAX_DICT_SIZE = 8192
+            assertTrue(db.catalog().require("p_dict").rowGroups().get(0).getColumn(0).isDictionaryEncoded);
+
+            String[] queries = {
+                    // Direct probe-dictionary join cache: 0-match (-1), 1-match (>=0), multi-match (-3)
+                    "SELECT COUNT(*), SUM(b.w), SUM(p.v) FROM p_dict p INNER JOIN b_dict b ON p.k = b.k",
+                    // Streaming AggOutputSource -> StreamingTopNSink with DOUBLE DESC + tie-breaker + OFFSET
+                    "SELECT p.k, SUM(p.v) AS sv, COUNT(*) AS cnt FROM p_dict p GROUP BY p.k ORDER BY sv DESC, p.k ASC LIMIT 15 OFFSET 5",
+                    // Streaming AggOutputSource -> StreamingTopNSink with BIGINT ASC + NULL key
+                    "SELECT p.g1, p.k, COUNT(*) AS cnt, SUM(p.v) AS sv FROM p_dict p GROUP BY p.g1, p.k ORDER BY cnt DESC, p.k ASC LIMIT 20"
+            };
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int threads : new int[]{1, 4}) {
+                    db.setThreads(threads);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + threads + "]", expected, actual);
+                }
+            }
+        }
+    }
 }
+
 
