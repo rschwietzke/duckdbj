@@ -324,32 +324,22 @@ public final class Binder {
                         plan.estimatedRows());
             }
 
-            // Emit Aggregate (single-stage standard or two-stage when DISTINCT aggregate is present)
+            // Emit Aggregate (DistinctHashAggregateSink splits DISTINCT deduplication from regular aggs at execution time)
             int gCount = groupKeyColsList.size();
             int aCount = aggs.size();
             int[] groupKeyCols = groupKeyColsList.stream().mapToInt(Integer::intValue).toArray();
-            boolean anyDistinct = collector.aggDistinct.stream().anyMatch(Boolean::booleanValue);
-
-            if (!anyDistinct) {
-                String[] aggOutNames = new String[gCount + aCount];
-                DataType[] aggOutTypes = new DataType[gCount + aCount];
-                for (int i = 0; i < gCount; i++) {
-                    aggOutNames[i] = groupKeyNames.get(i);
-                    aggOutTypes[i] = groupKeyTypes.get(i);
-                }
-                for (int i = 0; i < aCount; i++) {
-                    aggOutNames[gCount + i] = aggs.get(i).label();
-                    aggOutTypes[gCount + i] = aggs.get(i).outputType();
-                }
-                double estGroups = gCount == 0 ? 1.0 : Math.min(plan.estimatedRows(), Math.max(10.0, plan.estimatedRows() * 0.1));
-                plan = new LogicalPlan.Aggregate(plan, groupKeyCols, aggs, aggOutNames, aggOutTypes, estGroups);
-            } else {
-                DistinctPlanResult dpr = buildTwoStageDistinctAggregate(
-                        plan, groupKeyCols, groupKeyNames, groupKeyTypes, aggs, collector.aggDistinct, projExprs, havingExpr);
-                plan = dpr.plan();
-                projExprs = dpr.projExprs();
-                havingExpr = dpr.havingExpr();
+            String[] aggOutNames = new String[gCount + aCount];
+            DataType[] aggOutTypes = new DataType[gCount + aCount];
+            for (int i = 0; i < gCount; i++) {
+                aggOutNames[i] = groupKeyNames.get(i);
+                aggOutTypes[i] = groupKeyTypes.get(i);
             }
+            for (int i = 0; i < aCount; i++) {
+                aggOutNames[gCount + i] = aggs.get(i).label();
+                aggOutTypes[gCount + i] = aggs.get(i).outputType();
+            }
+            double estGroups = gCount == 0 ? 1.0 : Math.min(plan.estimatedRows(), Math.max(10.0, plan.estimatedRows() * 0.1));
+            plan = new LogicalPlan.Aggregate(plan, groupKeyCols, aggs, aggOutNames, aggOutTypes, estGroups);
 
             if (havingExpr != null) {
                 plan = new LogicalPlan.Filter(plan, havingExpr, Math.max(1.0, plan.estimatedRows() * 0.5));
@@ -724,7 +714,7 @@ public final class Binder {
                 argRef = new BoundExpr.ColRef(pIdx, preProjNames.get(pIdx), arg.type());
             }
             int idx = aggs.size();
-            aggs.add(new BoundExpr.AggSpec(func, argRef, outType, label));
+            aggs.add(new BoundExpr.AggSpec(func, argRef, outType, label, distinct));
             aggDistinct.add(distinct);
             aggDedupe.put(key, idx);
             return groupCount + idx;

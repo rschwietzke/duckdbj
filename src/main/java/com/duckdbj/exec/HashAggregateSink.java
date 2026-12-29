@@ -12,6 +12,9 @@ import com.duckdbj.vector.SelectionVector;
 import com.duckdbj.vector.SimdKernels;
 import com.duckdbj.vector.StringColumnVector;
 import com.duckdbj.vector.VectorConstants;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -20,9 +23,9 @@ import java.util.concurrent.Future;
 /**
  * High-performance HashAggregateSink supporting:
  *  - Scalar (0-key) fast path with SIMD sumDouble reductions
- *  - Parallel 16-way radix-partitioned ONE_INT aggregation & parallel merge (M4)
- *  - Specialized TWO_INT, THREE_INT (Q3), and STR_INT (Q9) fast paths
- *  - Dictionary-encoded 1-string & 2-string direct-lookup fast paths (Q1, M3, Q5)
+ *  - Parallel 128-way radix-partitioned aggregation with direct streaming output
+ *  - Specialized ONE_INT, ONE_LONG, TWO_INT, THREE_INT, INT_LONG, STR_INT, and flat/dict string fast paths
+ *  - Inline 16-byte string prefix/suffix (strFirst8/strLast8) equality without strBytes cache misses
  *  - Zero-allocation SoA open-addressing hash table with reusable gids buffer
  */
 public final class HashAggregateSink implements PhysicalSink {
@@ -30,6 +33,22 @@ public final class HashAggregateSink implements PhysicalSink {
     private static final int RADIX_SHIFT = 25; // top 7 bits of 32-bit hash -> 0..127
     private static final int PRE_AGG_LIMIT = 16_384;
     private static final int FLUSH_ROWS = 1024; // compact L1/L2 ring buffer per partition
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+
+    private static long loadFirst8(byte[] b, int off, int len) {
+        if (len >= 8) return (long) LONG_LE.get(b, off);
+        long v = 0L;
+        for (int i = 0; i < len; i++) {
+            v |= (b[off + i] & 0xFFL) << (i << 3);
+        }
+        return v;
+    }
+
+    private static long loadLast8(byte[] b, int off, int len) {
+        if (len <= 8) return 0L;
+        return (long) LONG_LE.get(b, off + len - 8);
+    }
 
     private final DataType[] inputTypes;
     private final int[] groupKeyCols;
@@ -51,6 +70,8 @@ public final class HashAggregateSink implements PhysicalSink {
     private final boolean isSingleSumDouble;
     private final boolean isSingleCountStar;
     private final boolean isNoAggs;
+    private final boolean hasMinMax;
+    private final boolean useStrInline;
     private final int[] aggArgCols; // -1 for COUNT(*) or constant arg
 
     private boolean useAdaptiveRadix;
@@ -94,12 +115,20 @@ public final class HashAggregateSink implements PhysicalSink {
         this.isDictMixedEligible = mixedOk && anyVarchar;
 
         this.aggArgCols = new int[aCount];
+        boolean mm = false;
         for (int i = 0; i < aCount; i++) {
-            BoundExpr arg = aggs.get(i).arg();
+            BoundExpr.AggSpec spec = aggs.get(i);
+            BoundExpr arg = spec.arg();
             aggArgCols[i] = (arg instanceof BoundExpr.ColRef cr) ? cr.index() : -1;
+            if (spec.func() == BoundExpr.AggSpec.AggFunc.MIN || spec.func() == BoundExpr.AggSpec.AggFunc.MAX) {
+                mm = true;
+            }
         }
+        this.hasMinMax = mm;
+        this.useStrInline = (gCount <= 2);
         this.isSingleSumDouble = (aCount == 1
-                && aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.SUM
+                && (aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.SUM
+                        || aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.AVG)
                 && aggArgCols[0] >= 0
                 && inputTypes[aggArgCols[0]] == DataType.DOUBLE);
         this.isSingleCountStar = (aCount == 1 && aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.COUNT_STAR);
@@ -233,10 +262,13 @@ public final class HashAggregateSink implements PhysicalSink {
                     int tupleRows = 0;
                     for (int w = 0; w < numWorkers; w++) {
                         preGrpSum += preCounts[w][p];
-                        ColumnarBuffer[] pbs = adaptiveWorkers.get(w).partBuffers;
+                        AdaptiveRadixState aw = adaptiveWorkers.get(w);
+                        ColumnarBuffer[] pbs = aw.partBuffers;
                         if (pbs != null && pbs[p] != null) {
                             tupleRows += pbs[p].rowCount;
                         }
+                        if (aw.ilLen != null) tupleRows += aw.ilLen[p];
+                        if (aw.olLen != null) tupleRows += aw.olLen[p];
                     }
                     if (pt == null && preGrpSum == 0 && tupleRows == 0) {
                         continue;
@@ -257,6 +289,14 @@ public final class HashAggregateSink implements PhysicalSink {
                     }
                     for (int w = 0; w < numWorkers; w++) {
                         AdaptiveRadixState aw = adaptiveWorkers.get(w);
+                        if (aw.ilLen != null && aw.ilLen[p] > 0) {
+                            pt.sinkIntLongNoAggsDirect(aw.ilK0[p], aw.ilK1[p], aw.ilH[p], aw.ilLen[p]);
+                            aw.ilK0[p] = null; aw.ilK1[p] = null; aw.ilH[p] = null; aw.ilLen[p] = 0;
+                        }
+                        if (aw.olLen != null && aw.olLen[p] > 0) {
+                            pt.sinkOneLongNoAggsDirect(aw.olK0[p], aw.olH[p], aw.olLen[p]);
+                            aw.olK0[p] = null; aw.olH[p] = null; aw.olLen[p] = 0;
+                        }
                         ColumnarBuffer[] pbs = aw.partBuffers;
                         if (pbs != null && pbs[p] != null) {
                             ColumnarBuffer pb = pbs[p];
@@ -397,6 +437,10 @@ public final class HashAggregateSink implements PhysicalSink {
     private static final int NULL_ONE_INT_HASH = 0x5bd1e995;
     private static final long NULL_KEY_HASH_64 = 0x9e3779b97f4a7c15L;
 
+    private static long hashIntLong(int k0, long k1) {
+        return HashJoinTable.mix64(k1 ^ ((long) k0 * 0x9E3779B97F4A7C15L));
+    }
+
     /**
      * Adaptive Two-Phase thread-local aggregator with bounded streaming L1/L2 radix buffers:
      *  - Phase 1a: L1/L2-hot pre-aggregation up to PRE_AGG_LIMIT (16,384) groups.
@@ -418,6 +462,15 @@ public final class HashAggregateSink implements PhysicalSink {
         int[] partOffsets;
         int[] writePos;
 
+        // Zero-copy primitive radix ring buffers for key-only (isNoAggs) INT+BIGINT and BIGINT deduplication
+        int[][] ilK0;
+        long[][] ilK1;
+        long[][] ilH;
+        int[] ilLen;
+        long[][] olK0;
+        long[][] olH;
+        int[] olLen;
+
         AdaptiveRadixState(boolean simd) {
             this.preAgg = new AggTable(512, simd);
         }
@@ -434,6 +487,38 @@ public final class HashAggregateSink implements PhysicalSink {
             this.partCounts = new int[RADIX_PARTS];
             this.partOffsets = new int[RADIX_PARTS];
             this.writePos = new int[RADIX_PARTS];
+            if (isIntLong && isNoAggs) {
+                this.ilK0 = new int[RADIX_PARTS][];
+                this.ilK1 = new long[RADIX_PARTS][];
+                this.ilH = new long[RADIX_PARTS][];
+                this.ilLen = new int[RADIX_PARTS];
+            } else if (isOneLong && isNoAggs) {
+                this.olK0 = new long[RADIX_PARTS][];
+                this.olH = new long[RADIX_PARTS][];
+                this.olLen = new int[RADIX_PARTS];
+            }
+        }
+
+        private void flushIntLongNoAggs(int p, int len) {
+            synchronized (partLocks[p]) {
+                AggTable pt = sharedParts[p];
+                if (pt == null) {
+                    pt = new AggTable(2048, preAgg.simd);
+                    sharedParts[p] = pt;
+                }
+                pt.sinkIntLongNoAggsDirect(ilK0[p], ilK1[p], ilH[p], len);
+            }
+        }
+
+        private void flushOneLongNoAggs(int p, int len) {
+            synchronized (partLocks[p]) {
+                AggTable pt = sharedParts[p];
+                if (pt == null) {
+                    pt = new AggTable(2048, preAgg.simd);
+                    sharedParts[p] = pt;
+                }
+                pt.sinkOneLongNoAggsDirect(olK0[p], olH[p], len);
+            }
         }
 
         private void flushPartitionBuffer(int p, ColumnarBuffer pb) {
@@ -470,13 +555,74 @@ public final class HashAggregateSink implements PhysicalSink {
                 return;
             }
 
+            SelectionVector sel = chunk.sel;
+            int[] idx = sel != null ? sel.indices : null;
+
+            // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only (INT, BIGINT) deduplication (CB_Q08/Q09)
+            if (ilLen != null
+                    && chunk.vectors[groupKeyCols[0]].validity.allValid
+                    && chunk.vectors[groupKeyCols[1]].validity.allValid) {
+                int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                long[] d1 = ((LongColumnVector) chunk.vectors[groupKeyCols[1]]).data;
+                for (int i = 0; i < n; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    int k0 = d0[r];
+                    long k1 = d1[r];
+                    long h = hashIntLong(k0, k1);
+                    int p = ((int) h) >>> RADIX_SHIFT;
+                    int pos = ilLen[p];
+                    int[] bk0 = ilK0[p];
+                    if (bk0 == null) {
+                        bk0 = new int[FLUSH_ROWS];
+                        ilK0[p] = bk0;
+                        ilK1[p] = new long[FLUSH_ROWS];
+                        ilH[p] = new long[FLUSH_ROWS];
+                    }
+                    bk0[pos] = k0;
+                    ilK1[p][pos] = k1;
+                    ilH[p][pos] = h;
+                    if (++pos == FLUSH_ROWS) {
+                        flushIntLongNoAggs(p, pos);
+                        ilLen[p] = 0;
+                    } else {
+                        ilLen[p] = pos;
+                    }
+                }
+                return;
+            }
+
+            // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only BIGINT deduplication (CB_Q04)
+            if (olLen != null && chunk.vectors[groupKeyCols[0]].validity.allValid) {
+                long[] d0 = ((LongColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                for (int i = 0; i < n; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    long k0 = d0[r];
+                    long h = HashJoinTable.mix64(k0);
+                    int p = ((int) h) >>> RADIX_SHIFT;
+                    int pos = olLen[p];
+                    long[] bk0 = olK0[p];
+                    if (bk0 == null) {
+                        bk0 = new long[FLUSH_ROWS];
+                        olK0[p] = bk0;
+                        olH[p] = new long[FLUSH_ROWS];
+                    }
+                    bk0[pos] = k0;
+                    olH[p][pos] = h;
+                    if (++pos == FLUSH_ROWS) {
+                        flushOneLongNoAggs(p, pos);
+                        olLen[p] = 0;
+                    } else {
+                        olLen[p] = pos;
+                    }
+                }
+                return;
+            }
+
             if (rowParts.length < n) {
                 rowParts = new int[Math.max(n, rowParts.length * 2)];
                 sortedRowIdx = new int[rowParts.length];
                 sortedRowHashes = new long[rowParts.length];
             }
-            SelectionVector sel = chunk.sel;
-            int[] idx = sel != null ? sel.indices : null;
             Arrays.fill(partCounts, 0);
             long[] generalPreHashes = null;
 
@@ -517,14 +663,14 @@ public final class HashAggregateSink implements PhysicalSink {
                 long[] d1 = ((LongColumnVector) chunk.vectors[groupKeyCols[1]]).data;
                 if (idx == null) {
                     for (int i = 0; i < n; i++) {
-                        int p = ((int) (HashJoinTable.mix64(d0[i]) ^ HashJoinTable.mix64(d1[i]))) >>> RADIX_SHIFT;
+                        int p = ((int) hashIntLong(d0[i], d1[i])) >>> RADIX_SHIFT;
                         rowParts[i] = p;
                         partCounts[p]++;
                     }
                 } else {
                     for (int i = 0; i < n; i++) {
                         int r = idx[i];
-                        int p = ((int) (HashJoinTable.mix64(d0[r]) ^ HashJoinTable.mix64(d1[r]))) >>> RADIX_SHIFT;
+                        int p = ((int) hashIntLong(d0[r], d1[r])) >>> RADIX_SHIFT;
                         rowParts[i] = p;
                         partCounts[p]++;
                     }
@@ -532,23 +678,32 @@ public final class HashAggregateSink implements PhysicalSink {
             } else if (isOneStr && chunk.vectors[groupKeyCols[0]].validity.allValid) {
                 StringColumnVector sv0 = (StringColumnVector) chunk.vectors[groupKeyCols[0]];
                 if (!sv0.isDictionaryEncoded) {
+                    if (preAgg.rowHashesScratch == null || preAgg.rowHashesScratch.length < n) {
+                        preAgg.rowHashesScratch = new long[Math.max(n, VectorConstants.STANDARD_VECTOR_SIZE)];
+                    }
+                    long[] outH = preAgg.rowHashesScratch;
                     byte[] bytes = sv0.bytes;
                     int[] offs = sv0.offsets;
                     int[] lens = sv0.lengths;
                     if (idx == null) {
                         for (int i = 0; i < n; i++) {
-                            int p = ((int) StringColumnVector.hashBytes(bytes, offs[i], lens[i])) >>> RADIX_SHIFT;
+                            long h = StringColumnVector.hashBytes(bytes, offs[i], lens[i]);
+                            outH[i] = h;
+                            int p = ((int) h) >>> RADIX_SHIFT;
                             rowParts[i] = p;
                             partCounts[p]++;
                         }
                     } else {
                         for (int i = 0; i < n; i++) {
                             int r = idx[i];
-                            int p = ((int) StringColumnVector.hashBytes(bytes, offs[r], lens[r])) >>> RADIX_SHIFT;
+                            long h = StringColumnVector.hashBytes(bytes, offs[r], lens[r]);
+                            outH[i] = h;
+                            int p = ((int) h) >>> RADIX_SHIFT;
                             rowParts[i] = p;
                             partCounts[p]++;
                         }
                     }
+                    generalPreHashes = outH;
                 } else {
                     byte[][] dv = sv0.dictValues;
                     int[] codes = sv0.dictCodes;
@@ -684,6 +839,8 @@ public final class HashAggregateSink implements PhysicalSink {
         byte[][] strBytes;
         int[][] strOffsets;
         int[][] strLengths;
+        long[][] strFirst8;
+        long[][] strLast8;
         int[] strBytesUsed;
         boolean[][] keyIsNull; // lazily allocated per group key col on first NULL
 
@@ -716,6 +873,13 @@ public final class HashAggregateSink implements PhysicalSink {
         int[] mixedK2;
         int mixedSyncedGroupCount = 0;
 
+        // Self-adapting dense direct-array cache for small-domain 1-Int, 2-Int, and 3-Int group keys (<= 65,536 slots)
+        boolean intDirectTried = false;
+        int[] intDirectMap;
+        int directBase0, directInv0;
+        int directBase1, directInv1, directShift1;
+        int directBase2, directInv2, directShift0;
+
         AggTable(int initialCap, boolean simd) {
             this.simd = simd;
             this.capacity = Math.max(1, initialCap);
@@ -733,6 +897,8 @@ public final class HashAggregateSink implements PhysicalSink {
                 this.strBytes = new byte[gCount][];
                 this.strOffsets = new int[gCount][];
                 this.strLengths = new int[gCount][];
+                this.strFirst8 = useStrInline ? new long[gCount][] : null;
+                this.strLast8 = useStrInline ? new long[gCount][] : null;
                 this.strBytesUsed = new int[gCount];
                 this.keyIsNull = new boolean[gCount][];
 
@@ -745,6 +911,10 @@ public final class HashAggregateSink implements PhysicalSink {
                         case VARCHAR -> {
                             strOffsets[g] = new int[capacity];
                             strLengths[g] = new int[capacity];
+                            if (useStrInline) {
+                                strFirst8[g] = new long[capacity];
+                                strLast8[g] = new long[capacity];
+                            }
                             strBytes[g] = new byte[Math.max(64, capacity * 12)];
                         }
                     }
@@ -801,6 +971,10 @@ public final class HashAggregateSink implements PhysicalSink {
                         case VARCHAR -> {
                             strOffsets[g] = Arrays.copyOf(strOffsets[g], newCap);
                             strLengths[g] = Arrays.copyOf(strLengths[g], newCap);
+                            if (useStrInline) {
+                                strFirst8[g] = Arrays.copyOf(strFirst8[g], newCap);
+                                strLast8[g] = Arrays.copyOf(strLast8[g], newCap);
+                            }
                         }
                     }
                     if (keyIsNull[g] != null) keyIsNull[g] = Arrays.copyOf(keyIsNull[g], newCap);
@@ -857,6 +1031,7 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         void initAggRow(int gid) {
+            if (!hasMinMax) return;
             for (int a = 0; a < aCount; a++) {
                 countStates[a][gid] = 0;
                 BoundExpr.AggSpec.AggFunc fn = aggs.get(a).func();
@@ -1151,6 +1326,166 @@ public final class HashAggregateSink implements PhysicalSink {
             accumulateBatch(chunk, n, idx, gids);
         }
 
+        void sinkOneLongNoAggsDirect(long[] k0s, long[] hs, int len) {
+            long[] lk0 = longKeys[0];
+            boolean[] n0 = keyIsNull[0];
+            int[] sl = slots;
+            int sm = slotMask;
+            if (n0 == null) {
+                for (int i = 0; i < len; i++) {
+                    long k = k0s[i];
+                    long h = hs[i];
+                    int s = ((int) h) & sm;
+                    boolean found = false;
+                    while (true) {
+                        int gid = sl[s];
+                        if (gid == -1) break;
+                        if (lk0[gid] == k) {
+                            found = true;
+                            break;
+                        }
+                        s = (s + 1) & sm;
+                    }
+                    if (!found) {
+                        if ((groupCount + 1) * 2 >= sl.length) {
+                            rehash(sl.length * 2);
+                            sl = slots;
+                            sm = slotMask;
+                            s = ((int) h) & sm;
+                            while (sl[s] != -1) s = (s + 1) & sm;
+                        }
+                        int ng = groupCount++;
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            lk0 = longKeys[0];
+                        }
+                        sl[s] = ng;
+                        hashes[ng] = h;
+                        lk0[ng] = k;
+                    }
+                }
+            } else {
+                for (int i = 0; i < len; i++) {
+                    long k = k0s[i];
+                    long h = hs[i];
+                    int s = ((int) h) & sm;
+                    boolean found = false;
+                    while (true) {
+                        int gid = sl[s];
+                        if (gid == -1) break;
+                        if (!n0[gid] && lk0[gid] == k) {
+                            found = true;
+                            break;
+                        }
+                        s = (s + 1) & sm;
+                    }
+                    if (!found) {
+                        if ((groupCount + 1) * 2 >= sl.length) {
+                            rehash(sl.length * 2);
+                            sl = slots;
+                            sm = slotMask;
+                            s = ((int) h) & sm;
+                            while (sl[s] != -1) s = (s + 1) & sm;
+                        }
+                        int ng = groupCount++;
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            lk0 = longKeys[0];
+                            n0 = keyIsNull[0];
+                        }
+                        sl[s] = ng;
+                        hashes[ng] = h;
+                        lk0[ng] = k;
+                    }
+                }
+            }
+        }
+
+        void sinkIntLongNoAggsDirect(int[] k0s, long[] k1s, long[] hs, int len) {
+            int[] ik0 = intKeys[0];
+            long[] lk1 = longKeys[1];
+            boolean[] n0 = keyIsNull[0];
+            boolean[] n1 = keyIsNull[1];
+            int[] sl = slots;
+            int sm = slotMask;
+            if (n0 == null && n1 == null) {
+                for (int i = 0; i < len; i++) {
+                    int k0 = k0s[i];
+                    long k1 = k1s[i];
+                    long h = hs[i];
+                    int s = ((int) h) & sm;
+                    boolean found = false;
+                    while (true) {
+                        int gid = sl[s];
+                        if (gid == -1) break;
+                        if (ik0[gid] == k0 && lk1[gid] == k1) {
+                            found = true;
+                            break;
+                        }
+                        s = (s + 1) & sm;
+                    }
+                    if (!found) {
+                        if ((groupCount + 1) * 2 >= sl.length) {
+                            rehash(sl.length * 2);
+                            sl = slots;
+                            sm = slotMask;
+                            s = ((int) h) & sm;
+                            while (sl[s] != -1) s = (s + 1) & sm;
+                        }
+                        int ng = groupCount++;
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            ik0 = intKeys[0];
+                            lk1 = longKeys[1];
+                        }
+                        sl[s] = ng;
+                        hashes[ng] = h;
+                        ik0[ng] = k0;
+                        lk1[ng] = k1;
+                    }
+                }
+            } else {
+                for (int i = 0; i < len; i++) {
+                    int k0 = k0s[i];
+                    long k1 = k1s[i];
+                    long h = hs[i];
+                    int s = ((int) h) & sm;
+                    boolean found = false;
+                    while (true) {
+                        int gid = sl[s];
+                        if (gid == -1) break;
+                        if ((n0 == null || !n0[gid]) && (n1 == null || !n1[gid])
+                                && ik0[gid] == k0 && lk1[gid] == k1) {
+                            found = true;
+                            break;
+                        }
+                        s = (s + 1) & sm;
+                    }
+                    if (!found) {
+                        if ((groupCount + 1) * 2 >= sl.length) {
+                            rehash(sl.length * 2);
+                            sl = slots;
+                            sm = slotMask;
+                            s = ((int) h) & sm;
+                            while (sl[s] != -1) s = (s + 1) & sm;
+                        }
+                        int ng = groupCount++;
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            ik0 = intKeys[0];
+                            lk1 = longKeys[1];
+                            n0 = keyIsNull[0];
+                            n1 = keyIsNull[1];
+                        }
+                        sl[s] = ng;
+                        hashes[ng] = h;
+                        ik0[ng] = k0;
+                        lk1[ng] = k1;
+                    }
+                }
+            }
+        }
+
         private void sinkIntLong(DataChunk chunk, int n) {
             if (keyIsNull[0] != null || keyIsNull[1] != null
                     || !chunk.vectors[groupKeyCols[0]].validity.allValid
@@ -1170,7 +1505,7 @@ public final class HashAggregateSink implements PhysicalSink {
                     int r = idx != null ? idx[i] : i;
                     int k0 = d0[r];
                     long k1 = d1[r];
-                    long h = HashJoinTable.mix64(k0) ^ HashJoinTable.mix64(k1);
+                    long h = hashIntLong(k0, k1);
                     int s = ((int) h) & slotMask;
                     boolean found = false;
                     while (true) {
@@ -1211,7 +1546,7 @@ public final class HashAggregateSink implements PhysicalSink {
                     int r = idx != null ? idx[i] : i;
                     int k0 = d0[r];
                     long k1 = d1[r];
-                    long h = HashJoinTable.mix64(k0) ^ HashJoinTable.mix64(k1);
+                    long h = hashIntLong(k0, k1);
                     int s = ((int) h) & slotMask;
                     int found = -1;
                     while (true) {
@@ -1256,7 +1591,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 int r = idx != null ? idx[i] : i;
                 int k0 = d0[r];
                 long k1 = d1[r];
-                long h = HashJoinTable.mix64(k0) ^ HashJoinTable.mix64(k1);
+                long h = hashIntLong(k0, k1);
                 int s = ((int) h) & slotMask;
                 int found = -1;
                 while (true) {
@@ -1524,6 +1859,140 @@ public final class HashAggregateSink implements PhysicalSink {
             return true;
         }
 
+        private static int nextPow2(int v) {
+            if (v <= 4) return 4;
+            return Integer.highestOneBit(v - 1) << 1;
+        }
+
+        private void tryInitDirectTwoInt(int[] d0, int[] d1, int[] idx, int n) {
+            intDirectTried = true;
+            if (n <= 0) return;
+            int min0 = Integer.MAX_VALUE, max0 = Integer.MIN_VALUE;
+            int min1 = Integer.MAX_VALUE, max1 = Integer.MIN_VALUE;
+            for (int i = 0; i < n; i++) {
+                int r = idx != null ? idx[i] : i;
+                int v0 = d0[r], v1 = d1[r];
+                if (v0 < min0) min0 = v0;
+                if (v0 > max0) max0 = v0;
+                if (v1 < min1) min1 = v1;
+                if (v1 > max1) max1 = v1;
+            }
+            long span0 = (long) max0 - (long) min0;
+            long span1 = (long) max1 - (long) min1;
+            if (span0 > 4096L || span1 > 4096L) return;
+            int b0 = (min0 >= 0 && max0 < 1024) ? 0 : min0;
+            int b1 = (min1 >= 0 && max1 < 1024) ? 0 : min1;
+            int len0 = nextPow2((int) Math.min(4096L, ((long) max0 - b0 + 1L) * 2L));
+            int len1 = nextPow2((int) Math.min(4096L, ((long) max1 - b1 + 1L) * 2L));
+            if ((long) len0 * len1 > 65_536L) {
+                len0 = nextPow2((int) ((long) max0 - b0 + 1L));
+                len1 = nextPow2((int) ((long) max1 - b1 + 1L));
+                if ((long) len0 * len1 > 65_536L) return;
+            }
+            intDirectMap = new int[len0 * len1];
+            Arrays.fill(intDirectMap, -1);
+            directBase0 = b0;
+            directBase1 = b1;
+            directInv0 = ~(len0 - 1);
+            directInv1 = ~(len1 - 1);
+            directShift1 = Integer.numberOfTrailingZeros(len1);
+        }
+
+        private int lookupOrInsertTwoInt(int k0, int k1) {
+            int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1));
+            int s = h & slotMask;
+            int[] ik0 = intKeys[0], ik1 = intKeys[1];
+            while (true) {
+                int gid = slots[s];
+                if (gid == -1) break;
+                if (ik0[gid] == k0 && ik1[gid] == k1) return gid;
+                s = (s + 1) & slotMask;
+            }
+            if ((groupCount + 1) * 2 >= slots.length) {
+                rehash(slots.length * 2);
+                s = h & slotMask;
+                while (slots[s] != -1) s = (s + 1) & slotMask;
+            }
+            int found = groupCount++;
+            ensureGroupCount(groupCount);
+            slots[s] = found;
+            hashes[found] = h;
+            intKeys[0][found] = k0;
+            intKeys[1][found] = k1;
+            if (hasMinMax) initAggRow(found);
+            return found;
+        }
+
+        private void tryInitDirectThreeInt(int[] d0, int[] d1, int[] d2, int[] idx, int n) {
+            intDirectTried = true;
+            if (n <= 0) return;
+            int min0 = Integer.MAX_VALUE, max0 = Integer.MIN_VALUE;
+            int min1 = Integer.MAX_VALUE, max1 = Integer.MIN_VALUE;
+            int min2 = Integer.MAX_VALUE, max2 = Integer.MIN_VALUE;
+            for (int i = 0; i < n; i++) {
+                int r = idx != null ? idx[i] : i;
+                int v0 = d0[r], v1 = d1[r], v2 = d2[r];
+                if (v0 < min0) min0 = v0;
+                if (v0 > max0) max0 = v0;
+                if (v1 < min1) min1 = v1;
+                if (v1 > max1) max1 = v1;
+                if (v2 < min2) min2 = v2;
+                if (v2 > max2) max2 = v2;
+            }
+            long span0 = (long) max0 - (long) min0;
+            long span1 = (long) max1 - (long) min1;
+            long span2 = (long) max2 - (long) min2;
+            if (span0 > 1024L || span1 > 1024L || span2 > 1024L) return;
+            int b0 = (min0 >= 0 && max0 < 256) ? 0 : min0;
+            int b1 = (min1 >= 0 && max1 < 256) ? 0 : min1;
+            int b2 = (min2 >= 0 && max2 < 256) ? 0 : min2;
+            int len0 = nextPow2((int) Math.min(1024L, ((long) max0 - b0 + 1L) * 2L));
+            int len1 = nextPow2((int) Math.min(1024L, ((long) max1 - b1 + 1L) * 2L));
+            int len2 = nextPow2((int) Math.min(1024L, ((long) max2 - b2 + 1L) * 2L));
+            if ((long) len0 * len1 * len2 > 65_536L) {
+                len0 = nextPow2((int) ((long) max0 - b0 + 1L));
+                len1 = nextPow2((int) ((long) max1 - b1 + 1L));
+                len2 = nextPow2((int) ((long) max2 - b2 + 1L));
+                if ((long) len0 * len1 * len2 > 65_536L) return;
+            }
+            intDirectMap = new int[len0 * len1 * len2];
+            Arrays.fill(intDirectMap, -1);
+            directBase0 = b0;
+            directBase1 = b1;
+            directBase2 = b2;
+            directInv0 = ~(len0 - 1);
+            directInv1 = ~(len1 - 1);
+            directInv2 = ~(len2 - 1);
+            directShift1 = Integer.numberOfTrailingZeros(len2);
+            directShift0 = Integer.numberOfTrailingZeros(len1) + directShift1;
+        }
+
+        private int lookupOrInsertThreeInt(int k0, int k1, int k2) {
+            int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1 ^ HashJoinTable.mix32(k2)));
+            int s = h & slotMask;
+            int[] ik0 = intKeys[0], ik1 = intKeys[1], ik2 = intKeys[2];
+            while (true) {
+                int gid = slots[s];
+                if (gid == -1) break;
+                if (ik0[gid] == k0 && ik1[gid] == k1 && ik2[gid] == k2) return gid;
+                s = (s + 1) & slotMask;
+            }
+            if ((groupCount + 1) * 2 >= slots.length) {
+                rehash(slots.length * 2);
+                s = h & slotMask;
+                while (slots[s] != -1) s = (s + 1) & slotMask;
+            }
+            int found = groupCount++;
+            ensureGroupCount(groupCount);
+            slots[s] = found;
+            hashes[found] = h;
+            intKeys[0][found] = k0;
+            intKeys[1][found] = k1;
+            intKeys[2][found] = k2;
+            if (hasMinMax) initAggRow(found);
+            return found;
+        }
+
         private void sinkTwoInt(DataChunk chunk, int n) {
             if (keyIsNull[0] != null || keyIsNull[1] != null
                     || !chunk.vectors[groupKeyCols[0]].validity.allValid
@@ -1535,6 +2004,104 @@ public final class HashAggregateSink implements PhysicalSink {
             int[] idx = sel != null ? sel.indices : null;
             int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
             int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
+
+            if (!intDirectTried) {
+                tryInitDirectTwoInt(d0, d1, idx, n);
+            }
+            if (intDirectMap != null) {
+                int[] dm = intDirectMap;
+                int b0 = directBase0, b1 = directBase1;
+                int inv0 = directInv0, inv1 = directInv1, sh1 = directShift1;
+                if (isSingleCountStar) {
+                    long[] cs = countStates[0];
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r], k1 = d1[r];
+                        int s0 = k0 - b0, s1 = k1 - b1;
+                        int gid;
+                        if (((s0 & inv0) | (s1 & inv1)) == 0) {
+                            int flat = (s0 << sh1) | s1;
+                            gid = dm[flat];
+                            if (gid == -1) {
+                                gid = lookupOrInsertTwoInt(k0, k1);
+                                dm[flat] = gid;
+                                cs = countStates[0];
+                            }
+                        } else {
+                            gid = lookupOrInsertTwoInt(k0, k1);
+                            cs = countStates[0];
+                        }
+                        cs[gid]++;
+                    }
+                    return;
+                }
+                if (isSingleSumDouble && chunk.vectors[aggArgCols[0]].validity.allValid) {
+                    double[] vd = ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data;
+                    double[] ds = doubleStates[0];
+                    long[] cs = countStates[0];
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r], k1 = d1[r];
+                        int s0 = k0 - b0, s1 = k1 - b1;
+                        int gid;
+                        if (((s0 & inv0) | (s1 & inv1)) == 0) {
+                            int flat = (s0 << sh1) | s1;
+                            gid = dm[flat];
+                            if (gid == -1) {
+                                gid = lookupOrInsertTwoInt(k0, k1);
+                                dm[flat] = gid;
+                                ds = doubleStates[0];
+                                cs = countStates[0];
+                            }
+                        } else {
+                            gid = lookupOrInsertTwoInt(k0, k1);
+                            ds = doubleStates[0];
+                            cs = countStates[0];
+                        }
+                        ds[gid] += vd[r];
+                        cs[gid]++;
+                    }
+                    return;
+                }
+                ensureGids(n);
+                int[] gids = gidsScratch;
+                if (idx == null) {
+                    for (int i = 0; i < n; i++) {
+                        int k0 = d0[i], k1 = d1[i];
+                        int s0 = k0 - b0, s1 = k1 - b1;
+                        if (((s0 & inv0) | (s1 & inv1)) == 0) {
+                            int flat = (s0 << sh1) | s1;
+                            int gid = dm[flat];
+                            if (gid == -1) {
+                                gid = lookupOrInsertTwoInt(k0, k1);
+                                dm[flat] = gid;
+                            }
+                            gids[i] = gid;
+                        } else {
+                            gids[i] = lookupOrInsertTwoInt(k0, k1);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int r = idx[i];
+                        int k0 = d0[r], k1 = d1[r];
+                        int s0 = k0 - b0, s1 = k1 - b1;
+                        if (((s0 & inv0) | (s1 & inv1)) == 0) {
+                            int flat = (s0 << sh1) | s1;
+                            int gid = dm[flat];
+                            if (gid == -1) {
+                                gid = lookupOrInsertTwoInt(k0, k1);
+                                dm[flat] = gid;
+                            }
+                            gids[i] = gid;
+                        } else {
+                            gids[i] = lookupOrInsertTwoInt(k0, k1);
+                        }
+                    }
+                }
+                if (!isNoAggs) accumulateBatch(chunk, n, idx, gids);
+                return;
+            }
 
             if (isNoAggs) {
                 int[] ik0 = intKeys[0], ik1 = intKeys[1];
@@ -1689,7 +2256,7 @@ public final class HashAggregateSink implements PhysicalSink {
                     hashes[found] = h;
                     intKeys[0][found] = k0;
                     intKeys[1][found] = k1;
-                    initAggRow(found);
+                    if (hasMinMax) initAggRow(found);
                 }
                 gids[i] = found;
             }
@@ -1709,6 +2276,80 @@ public final class HashAggregateSink implements PhysicalSink {
             int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
             int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
             int[] d2 = ((IntColumnVector) chunk.vectors[groupKeyCols[2]]).data;
+
+            if (!intDirectTried) {
+                tryInitDirectThreeInt(d0, d1, d2, idx, n);
+            }
+            if (intDirectMap != null) {
+                int[] dm = intDirectMap;
+                int b0 = directBase0, b1 = directBase1, b2 = directBase2;
+                int inv0 = directInv0, inv1 = directInv1, inv2 = directInv2;
+                int sh0 = directShift0, sh1 = directShift1;
+                if (isSingleCountStar) {
+                    long[] cs = countStates[0];
+                    if (idx == null) {
+                        for (int i = 0; i < n; i++) {
+                            int k0 = d0[i], k1 = d1[i], k2 = d2[i];
+                            int s0 = k0 - b0, s1 = k1 - b1, s2 = k2 - b2;
+                            int gid;
+                            if (((s0 & inv0) | (s1 & inv1) | (s2 & inv2)) == 0) {
+                                int flat = (s0 << sh0) | (s1 << sh1) | s2;
+                                gid = dm[flat];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertThreeInt(k0, k1, k2);
+                                    dm[flat] = gid;
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertThreeInt(k0, k1, k2);
+                                cs = countStates[0];
+                            }
+                            cs[gid]++;
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx[i];
+                            int k0 = d0[r], k1 = d1[r], k2 = d2[r];
+                            int s0 = k0 - b0, s1 = k1 - b1, s2 = k2 - b2;
+                            int gid;
+                            if (((s0 & inv0) | (s1 & inv1) | (s2 & inv2)) == 0) {
+                                int flat = (s0 << sh0) | (s1 << sh1) | s2;
+                                gid = dm[flat];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertThreeInt(k0, k1, k2);
+                                    dm[flat] = gid;
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertThreeInt(k0, k1, k2);
+                                cs = countStates[0];
+                            }
+                            cs[gid]++;
+                        }
+                    }
+                    return;
+                }
+                ensureGids(n);
+                int[] gids = gidsScratch;
+                for (int i = 0; i < n; i++) {
+                    int r = idx != null ? idx[i] : i;
+                    int k0 = d0[r], k1 = d1[r], k2 = d2[r];
+                    int s0 = k0 - b0, s1 = k1 - b1, s2 = k2 - b2;
+                    if (((s0 & inv0) | (s1 & inv1) | (s2 & inv2)) == 0) {
+                        int flat = (s0 << sh0) | (s1 << sh1) | s2;
+                        int gid = dm[flat];
+                        if (gid == -1) {
+                            gid = lookupOrInsertThreeInt(k0, k1, k2);
+                            dm[flat] = gid;
+                        }
+                        gids[i] = gid;
+                    } else {
+                        gids[i] = lookupOrInsertThreeInt(k0, k1, k2);
+                    }
+                }
+                if (!isNoAggs) accumulateBatch(chunk, n, idx, gids);
+                return;
+            }
 
             if (isNoAggs) {
                 int[] ik0 = intKeys[0], ik1 = intKeys[1], ik2 = intKeys[2];
@@ -2138,18 +2779,24 @@ public final class HashAggregateSink implements PhysicalSink {
             int[] lens = sv0.lengths;
 
             if (isNoAggs) {
+                int[] sl0 = strLengths[0];
+                long[] sf0 = strFirst8[0];
+                long[] slast0 = strLast8[0];
                 for (int i = 0; i < n; i++) {
                     int r = idx != null ? idx[i] : i;
                     int off = offs[r];
                     int len = lens[r];
                     long h = StringColumnVector.hashBytes(bytes, off, len);
+                    long f8 = loadFirst8(bytes, off, len);
+                    long l8 = loadLast8(bytes, off, len);
                     int s = ((int) h) & slotMask;
                     boolean found = false;
                     while (true) {
                         int gid = slots[s];
                         if (gid == -1) break;
-                        if (hashes[gid] == h && strLengths[0][gid] == len
-                                && Arrays.equals(strBytes[0], strOffsets[0][gid], strOffsets[0][gid] + len, bytes, off, off + len)) {
+                        if (hashes[gid] == h && sl0[gid] == len && sf0[gid] == f8
+                                && (len <= 8 || (slast0[gid] == l8
+                                && (len <= 16 || Arrays.equals(strBytes[0], strOffsets[0][gid] + 8, strOffsets[0][gid] + len - 8, bytes, off + 8, off + len - 8))))) {
                             found = true;
                             break;
                         }
@@ -2162,10 +2809,15 @@ public final class HashAggregateSink implements PhysicalSink {
                             while (slots[s] != -1) s = (s + 1) & slotMask;
                         }
                         int ng = groupCount++;
-                        ensureGroupCount(groupCount);
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            sl0 = strLengths[0];
+                            sf0 = strFirst8[0];
+                            slast0 = strLast8[0];
+                        }
                         slots[s] = ng;
                         hashes[ng] = h;
-                        storeStringKey(0, ng, bytes, off, len);
+                        storeStringKeyPreloaded(0, ng, bytes, off, len, f8, l8);
                     }
                 }
                 return true;
@@ -2173,18 +2825,24 @@ public final class HashAggregateSink implements PhysicalSink {
 
             if (isSingleCountStar) {
                 long[] cs = countStates[0];
+                int[] sl0 = strLengths[0];
+                long[] sf0 = strFirst8[0];
+                long[] slast0 = strLast8[0];
                 for (int i = 0; i < n; i++) {
                     int r = idx != null ? idx[i] : i;
                     int off = offs[r];
                     int len = lens[r];
                     long h = StringColumnVector.hashBytes(bytes, off, len);
+                    long f8 = loadFirst8(bytes, off, len);
+                    long l8 = loadLast8(bytes, off, len);
                     int s = ((int) h) & slotMask;
                     int found = -1;
                     while (true) {
                         int gid = slots[s];
                         if (gid == -1) break;
-                        if (hashes[gid] == h && strLengths[0][gid] == len
-                                && Arrays.equals(strBytes[0], strOffsets[0][gid], strOffsets[0][gid] + len, bytes, off, off + len)) {
+                        if (hashes[gid] == h && sl0[gid] == len && sf0[gid] == f8
+                                && (len <= 8 || (slast0[gid] == l8
+                                && (len <= 16 || Arrays.equals(strBytes[0], strOffsets[0][gid] + 8, strOffsets[0][gid] + len - 8, bytes, off + 8, off + len - 8))))) {
                             found = gid;
                             break;
                         }
@@ -2200,10 +2858,13 @@ public final class HashAggregateSink implements PhysicalSink {
                         if (groupCount > capacity) {
                             ensureGroupCount(groupCount);
                             cs = countStates[0];
+                            sl0 = strLengths[0];
+                            sf0 = strFirst8[0];
+                            slast0 = strLast8[0];
                         }
                         slots[s] = found;
                         hashes[found] = h;
-                        storeStringKey(0, found, bytes, off, len);
+                        storeStringKeyPreloaded(0, found, bytes, off, len, f8, l8);
                         cs[found] = 1L;
                         continue;
                     }
@@ -2214,18 +2875,24 @@ public final class HashAggregateSink implements PhysicalSink {
 
             ensureGids(n);
             int[] gids = gidsScratch;
+            int[] sl0 = strLengths[0];
+            long[] sf0 = strFirst8[0];
+            long[] slast0 = strLast8[0];
             for (int i = 0; i < n; i++) {
                 int r = idx != null ? idx[i] : i;
                 int off = offs[r];
                 int len = lens[r];
                 long h = StringColumnVector.hashBytes(bytes, off, len);
+                long f8 = loadFirst8(bytes, off, len);
+                long l8 = loadLast8(bytes, off, len);
                 int s = ((int) h) & slotMask;
                 int found = -1;
                 while (true) {
                     int gid = slots[s];
                     if (gid == -1) break;
-                    if (hashes[gid] == h && strLengths[0][gid] == len
-                            && Arrays.equals(strBytes[0], strOffsets[0][gid], strOffsets[0][gid] + len, bytes, off, off + len)) {
+                    if (hashes[gid] == h && sl0[gid] == len && sf0[gid] == f8
+                            && (len <= 8 || (slast0[gid] == l8
+                            && (len <= 16 || Arrays.equals(strBytes[0], strOffsets[0][gid] + 8, strOffsets[0][gid] + len - 8, bytes, off + 8, off + len - 8))))) {
                         found = gid;
                         break;
                     }
@@ -2238,11 +2905,16 @@ public final class HashAggregateSink implements PhysicalSink {
                         while (slots[s] != -1) s = (s + 1) & slotMask;
                     }
                     found = groupCount++;
-                    ensureGroupCount(groupCount);
+                    if (groupCount > capacity) {
+                        ensureGroupCount(groupCount);
+                        sl0 = strLengths[0];
+                        sf0 = strFirst8[0];
+                        slast0 = strLast8[0];
+                    }
                     slots[s] = found;
                     hashes[found] = h;
-                    storeStringKey(0, found, bytes, off, len);
-                    initAggRow(found);
+                    storeStringKeyPreloaded(0, found, bytes, off, len, f8, l8);
+                    if (hasMinMax) initAggRow(found);
                 }
                 gids[i] = found;
             }
@@ -2543,6 +3215,25 @@ public final class HashAggregateSink implements PhysicalSink {
             }
         }
 
+        private void tryInitDirectOneInt(int[] keyData, int[] idx, int n) {
+            intDirectTried = true;
+            if (n <= 0) return;
+            int min = Integer.MAX_VALUE, max = Integer.MIN_VALUE;
+            for (int i = 0; i < n; i++) {
+                int v = keyData[idx != null ? idx[i] : i];
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+            long span = (long) max - (long) min;
+            if (span > 16_384L) return;
+            int b0 = (min >= 0 && max < 32_768) ? 0 : min;
+            int len = Math.min(32_768, nextPow2((int) Math.min(32_768L, ((long) max - b0 + 1L) * 2L)));
+            intDirectMap = new int[len];
+            Arrays.fill(intDirectMap, -1);
+            directBase0 = b0;
+            directInv0 = ~(len - 1);
+        }
+
         private void sinkOneInt(DataChunk chunk, int n) {
             if (keyIsNull[0] != null || !chunk.vectors[groupKeyCols[0]].validity.allValid) {
                 sinkGeneral(chunk, n);
@@ -2551,6 +3242,138 @@ public final class HashAggregateSink implements PhysicalSink {
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
             int[] keyData = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+
+            if (!intDirectTried) {
+                tryInitDirectOneInt(keyData, idx, n);
+            }
+            if (intDirectMap != null) {
+                int[] dm = intDirectMap;
+                int b0 = directBase0;
+                int inv0 = directInv0;
+                if (isSingleSumDouble && chunk.vectors[aggArgCols[0]].validity.allValid) {
+                    double[] vd = ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data;
+                    double[] ds = doubleStates[0];
+                    long[] cs = countStates[0];
+                    if (idx == null && b0 == 0) {
+                        for (int i = 0; i < n; i++) {
+                            int k = keyData[i];
+                            int gid;
+                            if ((k & inv0) == 0) {
+                                gid = dm[k];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                    dm[k] = gid;
+                                    ds = doubleStates[0];
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                ds = doubleStates[0];
+                                cs = countStates[0];
+                            }
+                            ds[gid] += vd[i];
+                            cs[gid]++;
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = idx != null ? idx[i] : i;
+                            int k = keyData[r];
+                            int s0 = k - b0;
+                            int gid;
+                            if ((s0 & inv0) == 0) {
+                                gid = dm[s0];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                    dm[s0] = gid;
+                                    ds = doubleStates[0];
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                ds = doubleStates[0];
+                                cs = countStates[0];
+                            }
+                            ds[gid] += vd[r];
+                            cs[gid]++;
+                        }
+                    }
+                    return;
+                }
+                if (isSingleCountStar) {
+                    long[] cs = countStates[0];
+                    if (idx == null && b0 == 0) {
+                        for (int i = 0; i < n; i++) {
+                            int k = keyData[i];
+                            int gid;
+                            if ((k & inv0) == 0) {
+                                gid = dm[k];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                    dm[k] = gid;
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                cs = countStates[0];
+                            }
+                            cs[gid]++;
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int k = keyData[idx != null ? idx[i] : i];
+                            int s0 = k - b0;
+                            int gid;
+                            if ((s0 & inv0) == 0) {
+                                gid = dm[s0];
+                                if (gid == -1) {
+                                    gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                    dm[s0] = gid;
+                                    cs = countStates[0];
+                                }
+                            } else {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                cs = countStates[0];
+                            }
+                            cs[gid]++;
+                        }
+                    }
+                    return;
+                }
+                ensureGids(n);
+                int[] gids = gidsScratch;
+                if (idx == null && b0 == 0) {
+                    for (int i = 0; i < n; i++) {
+                        int k = keyData[i];
+                        if ((k & inv0) == 0) {
+                            int gid = dm[k];
+                            if (gid == -1) {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                dm[k] = gid;
+                            }
+                            gids[i] = gid;
+                        } else {
+                            gids[i] = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n; i++) {
+                        int k = keyData[idx != null ? idx[i] : i];
+                        int s0 = k - b0;
+                        if ((s0 & inv0) == 0) {
+                            int gid = dm[s0];
+                            if (gid == -1) {
+                                gid = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                                dm[s0] = gid;
+                            }
+                            gids[i] = gid;
+                        } else {
+                            gids[i] = lookupOrInsertOneInt(k, HashJoinTable.mix32(k));
+                        }
+                    }
+                }
+                if (!isNoAggs) accumulateBatch(chunk, n, idx, gids);
+                return;
+            }
 
             if (isNoAggs) {
                 int[] k0 = intKeys[0];
@@ -2772,81 +3595,404 @@ public final class HashAggregateSink implements PhysicalSink {
         void sinkGeneralBufferWithHashes(ColumnarBuffer pb, long[] preHashes, DataChunk chunk) {
             int total = pb.rowCount;
             if (total == 0) return;
-            for (int offset = 0; offset < total; offset += VectorConstants.STANDARD_VECTOR_SIZE) {
-                int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, total - offset);
-                chunk.reset();
-                chunk.count = len;
-                for (int c = 0; c < inputTypes.length; c++) {
-                    switch (inputTypes[c]) {
-                        case INTEGER, DATE -> System.arraycopy(pb.intCols[c], offset, ((IntColumnVector) chunk.vectors[c]).data, 0, len);
-                        case BIGINT -> System.arraycopy(pb.longCols[c], offset, ((LongColumnVector) chunk.vectors[c]).data, 0, len);
-                        case DOUBLE -> System.arraycopy(pb.doubleCols[c], offset, ((DoubleColumnVector) chunk.vectors[c]).data, 0, len);
-                        case BOOLEAN -> System.arraycopy(pb.boolCols[c], offset, ((BooleanColumnVector) chunk.vectors[c]).data, 0, len);
-                        case VARCHAR -> {
-                            StringColumnVector sv = (StringColumnVector) chunk.vectors[c];
-                            if (pb.nullBits[c] == null) {
-                                int baseOff = pb.strOffsets[c][offset];
-                                int endIdx = offset + len - 1;
-                                int sliceLen = (pb.strOffsets[c][endIdx] + pb.strLengths[c][endIdx]) - baseOff;
-                                sv.ensureByteCapacity(sliceLen);
-                                System.arraycopy(pb.strBytes[c], baseOff, sv.bytes, 0, sliceLen);
-                                int[] so = pb.strOffsets[c], sl = pb.strLengths[c];
-                                int[] vo = sv.offsets, vl = sv.lengths;
-                                for (int i = 0; i < len; i++) {
-                                    vo[i] = so[offset + i] - baseOff;
-                                    vl[i] = sl[offset + i];
+
+            if (isOneStr && keyIsNull[0] == null && pb.nullBits[groupKeyCols[0]] == null) {
+                sinkOneFlatStringBufferDirect(pb, preHashes, total);
+                return;
+            }
+            sinkGeneralBufferDirect(pb, preHashes, total);
+        }
+
+        private void sinkOneFlatStringBufferDirect(ColumnarBuffer pb, long[] preHashes, int n) {
+            int kc = groupKeyCols[0];
+            byte[] bytes = pb.strBytes[kc];
+            int[] offs = pb.strOffsets[kc];
+            int[] lens = pb.strLengths[kc];
+
+            ensureGids(n);
+            int[] gids = gidsScratch;
+            int[] sl0 = strLengths[0];
+            long[] sf0 = strFirst8[0];
+            long[] slast0 = strLast8[0];
+            int[] sl = slots;
+            int sm = slotMask;
+
+            for (int i = 0; i < n; i++) {
+                int off = offs[i];
+                int len = lens[i];
+                long h = preHashes[i];
+                long f8 = loadFirst8(bytes, off, len);
+                long l8 = loadLast8(bytes, off, len);
+                int s = ((int) h) & sm;
+                int found = -1;
+                while (true) {
+                    int gid = sl[s];
+                    if (gid == -1) break;
+                    if (hashes[gid] == h && sl0[gid] == len && sf0[gid] == f8
+                            && (len <= 8 || (slast0[gid] == l8
+                            && (len <= 16 || Arrays.equals(strBytes[0], strOffsets[0][gid] + 8, strOffsets[0][gid] + len - 8, bytes, off + 8, off + len - 8))))) {
+                        found = gid;
+                        break;
+                    }
+                    s = (s + 1) & sm;
+                }
+                if (found == -1) {
+                    if ((groupCount + 1) * 2 >= sl.length) {
+                        rehash(sl.length * 2);
+                        sl = slots;
+                        sm = slotMask;
+                        s = ((int) h) & sm;
+                        while (sl[s] != -1) s = (s + 1) & sm;
+                    }
+                    found = groupCount++;
+                    if (groupCount > capacity) {
+                        ensureGroupCount(groupCount);
+                        sl0 = strLengths[0];
+                        sf0 = strFirst8[0];
+                        slast0 = strLast8[0];
+                    }
+                    sl[s] = found;
+                    hashes[found] = h;
+                    storeStringKeyPreloaded(0, found, bytes, off, len, f8, l8);
+                    if (hasMinMax) initAggRow(found);
+                }
+                gids[i] = found;
+            }
+            accumulateBufferBatch(pb, n, gids);
+        }
+
+        private void sinkGeneralBufferDirect(ColumnarBuffer pb, long[] preHashes, int n) {
+            ensureGids(n);
+            int[] gids = gidsScratch;
+            boolean noNullKeys = !hasAnyNullKeyState();
+            if (noNullKeys) {
+                for (int g = 0; g < gCount; g++) {
+                    if (pb.nullBits[groupKeyCols[g]] != null) { noNullKeys = false; break; }
+                }
+            }
+            int[] sl = slots;
+            int sm = slotMask;
+            for (int i = 0; i < n; i++) {
+                long h = preHashes[i];
+                int s = ((int) h) & sm;
+                int found = -1;
+                while (true) {
+                    int gid = sl[s];
+                    if (gid == -1) break;
+                    if (hashes[gid] == h && (noNullKeys ? keysEqualBufferNoNull(gid, pb, i) : keysEqualBuffer(gid, pb, i))) {
+                        found = gid;
+                        break;
+                    }
+                    s = (s + 1) & sm;
+                }
+                if (found == -1) {
+                    if ((groupCount + 1) * 2 >= sl.length) {
+                        rehash(sl.length * 2);
+                        sl = slots;
+                        sm = slotMask;
+                        s = ((int) h) & sm;
+                        while (sl[s] != -1) s = (s + 1) & sm;
+                    }
+                    found = groupCount++;
+                    ensureGroupCount(groupCount);
+                    sl[s] = found;
+                    hashes[found] = h;
+                    if (noNullKeys) storeBufferKeysNoNull(found, pb, i);
+                    else storeBufferKeys(found, pb, i);
+                    if (hasMinMax) initAggRow(found);
+                }
+                gids[i] = found;
+            }
+            accumulateBufferBatch(pb, n, gids);
+        }
+
+        private boolean keysEqualBufferNoNull(int gid, ColumnarBuffer pb, int row) {
+            for (int g = 0; g < gCount; g++) {
+                int col = groupKeyCols[g];
+                boolean eq = switch (groupTypes[g]) {
+                    case INTEGER, DATE -> intKeys[g][gid] == pb.intCols[col][row];
+                    case BIGINT -> longKeys[g][gid] == pb.longCols[col][row];
+                    case DOUBLE -> {
+                        double a = doubleKeys[g][gid];
+                        double b = pb.doubleCols[col][row];
+                        yield a == b || (Double.isNaN(a) && Double.isNaN(b));
+                    }
+                    case BOOLEAN -> boolKeys[g][gid] == pb.boolCols[col][row];
+                    case VARCHAR -> stringEqualsBytes(g, gid, pb.strBytes[col], pb.strOffsets[col][row], pb.strLengths[col][row]);
+                };
+                if (!eq) return false;
+            }
+            return true;
+        }
+
+        private boolean keysEqualBuffer(int gid, ColumnarBuffer pb, int row) {
+            for (int g = 0; g < gCount; g++) {
+                int col = groupKeyCols[g];
+                boolean kNull = keyIsNull[g] != null && keyIsNull[g][gid];
+                boolean cNull = !pb.isValid(col, row);
+                if (kNull || cNull) {
+                    if (kNull != cNull) return false;
+                    continue;
+                }
+                boolean eq = switch (groupTypes[g]) {
+                    case INTEGER, DATE -> intKeys[g][gid] == pb.intCols[col][row];
+                    case BIGINT -> longKeys[g][gid] == pb.longCols[col][row];
+                    case DOUBLE -> {
+                        double a = doubleKeys[g][gid];
+                        double b = pb.doubleCols[col][row];
+                        yield a == b || (Double.isNaN(a) && Double.isNaN(b));
+                    }
+                    case BOOLEAN -> boolKeys[g][gid] == pb.boolCols[col][row];
+                    case VARCHAR -> stringEqualsBytes(g, gid, pb.strBytes[col], pb.strOffsets[col][row], pb.strLengths[col][row]);
+                };
+                if (!eq) return false;
+            }
+            return true;
+        }
+
+        private void storeBufferKeysNoNull(int gid, ColumnarBuffer pb, int row) {
+            for (int g = 0; g < gCount; g++) {
+                int col = groupKeyCols[g];
+                switch (groupTypes[g]) {
+                    case INTEGER, DATE -> intKeys[g][gid] = pb.intCols[col][row];
+                    case BIGINT -> longKeys[g][gid] = pb.longCols[col][row];
+                    case DOUBLE -> doubleKeys[g][gid] = pb.doubleCols[col][row];
+                    case BOOLEAN -> boolKeys[g][gid] = pb.boolCols[col][row];
+                    case VARCHAR -> storeStringKey(g, gid, pb.strBytes[col], pb.strOffsets[col][row], pb.strLengths[col][row]);
+                }
+            }
+        }
+
+        private void storeBufferKeys(int gid, ColumnarBuffer pb, int row) {
+            for (int g = 0; g < gCount; g++) {
+                int col = groupKeyCols[g];
+                if (!pb.isValid(col, row)) {
+                    markKeyNull(g, gid);
+                    continue;
+                }
+                switch (groupTypes[g]) {
+                    case INTEGER, DATE -> intKeys[g][gid] = pb.intCols[col][row];
+                    case BIGINT -> longKeys[g][gid] = pb.longCols[col][row];
+                    case DOUBLE -> doubleKeys[g][gid] = pb.doubleCols[col][row];
+                    case BOOLEAN -> boolKeys[g][gid] = pb.boolCols[col][row];
+                    case VARCHAR -> storeStringKey(g, gid, pb.strBytes[col], pb.strOffsets[col][row], pb.strLengths[col][row]);
+                }
+            }
+        }
+
+        private void accumulateBufferBatch(ColumnarBuffer pb, int n, int[] gids) {
+            for (int a = 0; a < aCount; a++) {
+                BoundExpr.AggSpec spec = aggs.get(a);
+                int col = aggArgCols[a];
+                long[] cnt = countStates[a];
+                switch (spec.func()) {
+                    case COUNT_STAR -> {
+                        for (int i = 0; i < n; i++) cnt[gids[i]]++;
+                    }
+                    case COUNT -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                for (int i = 0; i < n; i++) cnt[gids[i]]++;
+                            }
+                            break;
+                        }
+                        if (pb.nullBits[col] == null) {
+                            for (int i = 0; i < n; i++) cnt[gids[i]]++;
+                        } else {
+                            for (int i = 0; i < n; i++) {
+                                if (pb.isValid(col, i)) cnt[gids[i]]++;
+                            }
+                        }
+                    }
+                    case SUM, AVG -> {
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                if (doubleStates[a] != null) {
+                                    double cv = c.asDouble();
+                                    double[] ds = doubleStates[a];
+                                    for (int i = 0; i < n; i++) { int g = gids[i]; ds[g] += cv; cnt[g]++; }
+                                } else {
+                                    long cv = c.asLong();
+                                    long[] ls = longStates[a];
+                                    for (int i = 0; i < n; i++) { int g = gids[i]; ls[g] += cv; cnt[g]++; }
                                 }
-                                sv.bytesUsed = sliceLen;
+                            }
+                            break;
+                        }
+                        boolean allValid = pb.nullBits[col] == null;
+                        DataType dt = pb.types[col];
+                        if (doubleStates[a] != null) {
+                            double[] ds = doubleStates[a];
+                            if (allValid && dt == DataType.DOUBLE) {
+                                double[] src = pb.doubleCols[col];
+                                for (int i = 0; i < n; i++) { int g = gids[i]; ds[g] += src[i]; cnt[g]++; }
+                            } else if (allValid && (dt == DataType.INTEGER || dt == DataType.DATE)) {
+                                int[] src = pb.intCols[col];
+                                for (int i = 0; i < n; i++) { int g = gids[i]; ds[g] += src[i]; cnt[g]++; }
+                            } else if (allValid && dt == DataType.BIGINT) {
+                                long[] src = pb.longCols[col];
+                                for (int i = 0; i < n; i++) { int g = gids[i]; ds[g] += src[i]; cnt[g]++; }
                             } else {
-                                for (int i = 0; i < len; i++) {
-                                    if (!pb.isValid(c, offset + i)) sv.validity.setNull(i, sv.capacity);
-                                    else sv.setString(i, pb.strBytes[c], pb.strOffsets[c][offset + i], pb.strLengths[c][offset + i]);
+                                for (int i = 0; i < n; i++) {
+                                    if (!allValid && !pb.isValid(col, i)) continue;
+                                    int g = gids[i];
+                                    double v = dt == DataType.DOUBLE ? pb.doubleCols[col][i]
+                                            : (dt == DataType.BIGINT ? pb.longCols[col][i] : pb.intCols[col][i]);
+                                    ds[g] += v;
+                                    cnt[g]++;
+                                }
+                            }
+                        } else {
+                            long[] ls = longStates[a];
+                            if (allValid && (dt == DataType.INTEGER || dt == DataType.DATE)) {
+                                int[] src = pb.intCols[col];
+                                for (int i = 0; i < n; i++) { int g = gids[i]; ls[g] += src[i]; cnt[g]++; }
+                            } else if (allValid && dt == DataType.BIGINT) {
+                                long[] src = pb.longCols[col];
+                                for (int i = 0; i < n; i++) { int g = gids[i]; ls[g] += src[i]; cnt[g]++; }
+                            } else {
+                                for (int i = 0; i < n; i++) {
+                                    if (!allValid && !pb.isValid(col, i)) continue;
+                                    int g = gids[i];
+                                    ls[g] += (dt == DataType.BIGINT ? pb.longCols[col][i] : pb.intCols[col][i]);
+                                    cnt[g]++;
                                 }
                             }
                         }
                     }
-                    if (pb.nullBits[c] != null && inputTypes[c] != DataType.VARCHAR) {
-                        for (int i = 0; i < len; i++) {
-                            if (!pb.isValid(c, offset + i)) chunk.vectors[c].validity.setNull(i, chunk.vectors[c].capacity);
+                    case MIN, MAX -> {
+                        boolean isMin = spec.func() == BoundExpr.AggSpec.AggFunc.MIN;
+                        if (col < 0) {
+                            if (spec.arg() instanceof BoundExpr.Const c && !c.isNull()) {
+                                if (doubleStates[a] != null) {
+                                    double cv = c.asDouble();
+                                    double[] ds = doubleStates[a];
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        if (cnt[g] == 0 || (isMin ? cv < ds[g] : cv > ds[g])) ds[g] = cv;
+                                        cnt[g]++;
+                                    }
+                                } else if (longStates[a] != null) {
+                                    long cv = c.asLong();
+                                    long[] ls = longStates[a];
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        if (cnt[g] == 0 || (isMin ? cv < ls[g] : cv > ls[g])) ls[g] = cv;
+                                        cnt[g]++;
+                                    }
+                                } else if (intStates[a] != null) {
+                                    int cv = c.asInt();
+                                    int[] is = intStates[a];
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        if (cnt[g] == 0 || (isMin ? cv < is[g] : cv > is[g])) is[g] = cv;
+                                        cnt[g]++;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        boolean allValid = pb.nullBits[col] == null;
+                        if (doubleStates[a] != null) {
+                            double[] ds = doubleStates[a];
+                            double[] src = pb.doubleCols[col];
+                            if (allValid) {
+                                if (isMin) {
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        double val = src[i];
+                                        if (val < ds[g]) ds[g] = val;
+                                        cnt[g]++;
+                                    }
+                                } else {
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        double val = src[i];
+                                        if (val > ds[g]) ds[g] = val;
+                                        cnt[g]++;
+                                    }
+                                }
+                            } else {
+                                for (int i = 0; i < n; i++) {
+                                    if (!pb.isValid(col, i)) continue;
+                                    int g = gids[i];
+                                    double val = src[i];
+                                    if (isMin ? val < ds[g] : val > ds[g]) ds[g] = val;
+                                    cnt[g]++;
+                                }
+                            }
+                        } else if (longStates[a] != null) {
+                            long[] ls = longStates[a];
+                            long[] src = pb.longCols[col];
+                            for (int i = 0; i < n; i++) {
+                                if (!allValid && !pb.isValid(col, i)) continue;
+                                int g = gids[i];
+                                long val = src[i];
+                                if (isMin ? val < ls[g] : val > ls[g]) ls[g] = val;
+                                cnt[g]++;
+                            }
+                        } else if (intStates[a] != null) {
+                            int[] is = intStates[a];
+                            int[] src = pb.intCols[col];
+                            if (allValid) {
+                                if (isMin) {
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        int val = src[i];
+                                        if (val < is[g]) is[g] = val;
+                                        cnt[g]++;
+                                    }
+                                } else {
+                                    for (int i = 0; i < n; i++) {
+                                        int g = gids[i];
+                                        int val = src[i];
+                                        if (val > is[g]) is[g] = val;
+                                        cnt[g]++;
+                                    }
+                                }
+                            } else {
+                                for (int i = 0; i < n; i++) {
+                                    if (!pb.isValid(col, i)) continue;
+                                    int g = gids[i];
+                                    int val = src[i];
+                                    if (isMin ? val < is[g] : val > is[g]) is[g] = val;
+                                    cnt[g]++;
+                                }
+                            }
+                        } else if (boolStates[a] != null) {
+                            byte[] bs = boolStates[a];
+                            byte[] src = pb.boolCols[col];
+                            for (int i = 0; i < n; i++) {
+                                if (!allValid && !pb.isValid(col, i)) continue;
+                                int g = gids[i];
+                                byte val = src[i];
+                                if (cnt[g] == 0 || (isMin ? val < bs[g] : val > bs[g])) bs[g] = val;
+                                cnt[g]++;
+                            }
+                        } else if (aggStrValues[a] != null) {
+                            byte[][] as = aggStrValues[a];
+                            byte[] sb = pb.strBytes[col];
+                            int[] so = pb.strOffsets[col];
+                            int[] slen = pb.strLengths[col];
+                            for (int i = 0; i < n; i++) {
+                                if (!allValid && !pb.isValid(col, i)) continue;
+                                int g = gids[i];
+                                int off = so[i], len = slen[i];
+                                byte[] cur = as[g];
+                                if (cur == null) {
+                                    as[g] = Arrays.copyOfRange(sb, off, off + len);
+                                } else {
+                                    int cmp = Arrays.compareUnsigned(sb, off, off + len, cur, 0, cur.length);
+                                    if (isMin ? cmp < 0 : cmp > 0) {
+                                        as[g] = Arrays.copyOfRange(sb, off, off + len);
+                                    }
+                                }
+                                cnt[g]++;
+                            }
                         }
                     }
                 }
-                sinkGeneralWithPreHashes(chunk, len, preHashes, offset);
             }
-        }
-
-        private void sinkGeneralWithPreHashes(DataChunk chunk, int n, long[] preHashes, int hashOff) {
-            ensureGids(n);
-            int[] gids = gidsScratch;
-            for (int i = 0; i < n; i++) {
-                long h = preHashes[hashOff + i];
-                int s = ((int) h) & slotMask;
-                int found = -1;
-                while (true) {
-                    int gid = slots[s];
-                    if (gid == -1) break;
-                    if (hashes[gid] == h && keysEqualChunk(gid, chunk, i)) {
-                        found = gid;
-                        break;
-                    }
-                    s = (s + 1) & slotMask;
-                }
-                if (found == -1) {
-                    if ((groupCount + 1) * 2 >= slots.length) {
-                        rehash(slots.length * 2);
-                        s = ((int) h) & slotMask;
-                        while (slots[s] != -1) s = (s + 1) & slotMask;
-                    }
-                    found = groupCount++;
-                    ensureGroupCount(groupCount);
-                    slots[s] = found;
-                    hashes[found] = h;
-                    storeChunkKeys(found, chunk, i);
-                    initAggRow(found);
-                }
-                gids[i] = found;
-            }
-            accumulateBatch(chunk, n, null, gids);
         }
 
         private void sinkGeneral(DataChunk chunk, int n) {
@@ -3206,12 +4352,13 @@ public final class HashAggregateSink implements PhysicalSink {
             if (isIntLong) {
                 ColumnVector v0 = chunk.vectors[groupKeyCols[0]];
                 ColumnVector v1 = chunk.vectors[groupKeyCols[1]];
-                long h0 = (!v0.validity.allValid && !v0.validity.isValid(row))
-                        ? NULL_KEY_HASH_64
-                        : HashJoinTable.mix64(((IntColumnVector) v0).data[row]);
-                long h1 = (!v1.validity.allValid && !v1.validity.isValid(row))
-                        ? (NULL_KEY_HASH_64 ^ 0x517cc1b727220a95L)
-                        : HashJoinTable.mix64(((LongColumnVector) v1).data[row]);
+                boolean val0 = v0.validity.allValid || v0.validity.isValid(row);
+                boolean val1 = v1.validity.allValid || v1.validity.isValid(row);
+                if (val0 && val1) {
+                    return hashIntLong(((IntColumnVector) v0).data[row], ((LongColumnVector) v1).data[row]);
+                }
+                long h0 = val0 ? HashJoinTable.mix64(((IntColumnVector) v0).data[row]) : NULL_KEY_HASH_64;
+                long h1 = val1 ? HashJoinTable.mix64(((LongColumnVector) v1).data[row]) : (NULL_KEY_HASH_64 ^ 0x517cc1b727220a95L);
                 return h0 ^ h1;
             }
             if (isStrInt) {
@@ -3256,6 +4403,21 @@ public final class HashAggregateSink implements PhysicalSink {
             return h;
         }
 
+        private boolean stringEqualsBytes(int g, int gid, byte[] src, int off, int len) {
+            if (strLengths[g][gid] != len) return false;
+            if (len == 0) return true;
+            if (useStrInline) {
+                if (strFirst8[g][gid] != loadFirst8(src, off, len)) return false;
+                if (len <= 8) return true;
+                if (strLast8[g][gid] != loadLast8(src, off, len)) return false;
+                if (len <= 16) return true;
+                int gOff = strOffsets[g][gid];
+                return Arrays.equals(strBytes[g], gOff + 8, gOff + len - 8, src, off + 8, off + len - 8);
+            }
+            int gOff = strOffsets[g][gid];
+            return Arrays.equals(strBytes[g], gOff, gOff + len, src, off, off + len);
+        }
+
         private boolean keysEqualChunk(int gid, DataChunk chunk, int row) {
             for (int g = 0; g < gCount; g++) {
                 ColumnVector v = chunk.vectors[groupKeyCols[g]];
@@ -3276,11 +4438,7 @@ public final class HashAggregateSink implements PhysicalSink {
                     case BOOLEAN -> boolKeys[g][gid] == ((BooleanColumnVector) v).data[row];
                     case VARCHAR -> {
                         StringColumnVector sv = (StringColumnVector) v;
-                        int blen = strLengths[g][gid];
-                        int plen = sv.getLength(row);
-                        yield blen == plen && Arrays.equals(
-                                strBytes[g], strOffsets[g][gid], strOffsets[g][gid] + blen,
-                                sv.getBytesRef(row), sv.getOffset(row), sv.getOffset(row) + plen);
+                        yield stringEqualsBytes(g, gid, sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row));
                     }
                 };
                 if (!eq) return false;
@@ -3309,13 +4467,34 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         private void storeStringKey(int g, int gid, byte[] src, int off, int len) {
-            int pos = strBytesUsed[g];
-            if (pos + len > strBytes[g].length) {
-                strBytes[g] = Arrays.copyOf(strBytes[g], Math.max(pos + len, strBytes[g].length * 2));
+            if (useStrInline) {
+                storeStringKeyPreloaded(g, gid, src, off, len, loadFirst8(src, off, len), loadLast8(src, off, len));
+                return;
             }
-            System.arraycopy(src, off, strBytes[g], pos, len);
+            int pos = strBytesUsed[g];
+            byte[] dst = strBytes[g];
+            if (pos + len > dst.length) {
+                dst = Arrays.copyOf(dst, Math.max(pos + len, dst.length * 2));
+                strBytes[g] = dst;
+            }
+            if (len > 0) System.arraycopy(src, off, dst, pos, len);
             strOffsets[g][gid] = pos;
             strLengths[g][gid] = len;
+            strBytesUsed[g] = pos + len;
+        }
+
+        private void storeStringKeyPreloaded(int g, int gid, byte[] src, int off, int len, long f8, long l8) {
+            int pos = strBytesUsed[g];
+            byte[] dst = strBytes[g];
+            if (pos + len > dst.length) {
+                dst = Arrays.copyOf(dst, Math.max(pos + len, dst.length * 2));
+                strBytes[g] = dst;
+            }
+            if (len > 0) System.arraycopy(src, off, dst, pos, len);
+            strOffsets[g][gid] = pos;
+            strLengths[g][gid] = len;
+            strFirst8[g][gid] = f8;
+            strLast8[g][gid] = l8;
             strBytesUsed[g] = pos + len;
         }
 
@@ -3339,7 +4518,15 @@ public final class HashAggregateSink implements PhysicalSink {
                     case VARCHAR -> {
                         int l1 = strLengths[g][gid];
                         int l2 = other.strLengths[g][ogid];
-                        yield l1 == l2 && Arrays.equals(
+                        if (l1 != l2) yield false;
+                        if (useStrInline) {
+                            yield strFirst8[g][gid] == other.strFirst8[g][ogid]
+                                    && (l1 <= 8 || (strLast8[g][gid] == other.strLast8[g][ogid]
+                                    && (l1 <= 16 || Arrays.equals(
+                                    strBytes[g], strOffsets[g][gid] + 8, strOffsets[g][gid] + l1 - 8,
+                                    other.strBytes[g], other.strOffsets[g][ogid] + 8, other.strOffsets[g][ogid] + l2 - 8))));
+                        }
+                        yield Arrays.equals(
                                 strBytes[g], strOffsets[g][gid], strOffsets[g][gid] + l1,
                                 other.strBytes[g], other.strOffsets[g][ogid], other.strOffsets[g][ogid] + l2);
                     }

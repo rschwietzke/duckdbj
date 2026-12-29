@@ -674,6 +674,35 @@ public final class ExprEvaluator {
             }
         }
 
+        // Dense fast path for CAST(col AS INTEGER/DOUBLE) when non-null (e.g. TAXI_Q4 CAST(trip_distance AS INTEGER))
+        if (expr instanceof BoundExpr.Cast ce && ce.expr() instanceof BoundExpr.ColRef cr) {
+            ColumnVector srcVec = input.vectors[cr.index()];
+            if (srcVec.validity.allValid) {
+                if (out.type == DataType.INTEGER && srcVec instanceof DoubleColumnVector dv) {
+                    int[] dst = ((IntColumnVector) out).data;
+                    double[] src = dv.data;
+                    if (sel == null) {
+                        for (int i = 0; i < count; i++) dst[i] = (int) Math.round(src[i]);
+                    } else {
+                        int[] idx = sel.indices;
+                        for (int i = 0; i < count; i++) dst[i] = (int) Math.round(src[idx[i]]);
+                    }
+                    return;
+                }
+                if (out.type == DataType.DOUBLE && srcVec instanceof IntColumnVector iv) {
+                    double[] dst = ((DoubleColumnVector) out).data;
+                    int[] src = iv.data;
+                    if (sel == null) {
+                        for (int i = 0; i < count; i++) dst[i] = src[i];
+                    } else {
+                        int[] idx = sel.indices;
+                        for (int i = 0; i < count; i++) dst[i] = src[idx[i]];
+                    }
+                    return;
+                }
+            }
+        }
+
         // Fast path for non-null INTEGER binary expressions (e.g. lo_extendedprice * lo_discount, lo_revenue - lo_supplycost)
         if (out.type == DataType.INTEGER && expr instanceof BoundExpr.Binary b) {
             if (evalIntBinaryFast(b, input, sel, count, ((IntColumnVector) out).data)) {

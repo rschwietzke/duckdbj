@@ -219,19 +219,24 @@ public sealed interface BoundExpr permits
         }
     }
 
-    record AggSpec(AggFunc func, BoundExpr arg, DataType outputType, String label) {
+    record AggSpec(AggFunc func, BoundExpr arg, DataType outputType, String label, boolean distinct) {
         public enum AggFunc { SUM, AVG, COUNT_STAR, COUNT, MIN, MAX }
+
+        public AggSpec(AggFunc func, BoundExpr arg, DataType outputType, String label) {
+            this(func, arg, outputType, label, false);
+        }
 
         public void collectColumns(BitSet out) {
             if (arg != null) arg.collectColumns(out);
         }
 
         public AggSpec remap(int[] map) {
-            return new AggSpec(func, arg != null ? arg.remap(map) : null, outputType, label);
+            return new AggSpec(func, arg != null ? arg.remap(map) : null, outputType, label, distinct);
         }
 
         public String pretty() {
-            return func == AggFunc.COUNT_STAR ? "COUNT(*)" : func + "(" + (arg != null ? arg.pretty() : "") + ")";
+            if (func == AggFunc.COUNT_STAR) return "COUNT(*)";
+            return func + "(" + (distinct ? "DISTINCT " : "") + (arg != null ? arg.pretty() : "") + ")";
         }
     }
 

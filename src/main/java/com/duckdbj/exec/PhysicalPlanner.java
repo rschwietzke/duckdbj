@@ -89,8 +89,14 @@ public final class PhysicalPlanner {
                     yield new PipelineChain(new BufferSource(metaBuf), new ArrayList<>());
                 }
 
-                // Execute input pipeline into HashAggregateSink
+                // Execute input pipeline into DistinctHashAggregateSink or HashAggregateSink
                 PipelineChain child = buildPipeline(a.input(), ctx);
+                if (DistinctHashAggregateSink.hasDistinct(a.aggs())) {
+                    PhysicalSource outSrc = DistinctHashAggregateSink.execute(
+                            child.source, child.operators,
+                            a.input().outputTypes(), a.groupKeyCols(), a.aggs(), a.outputTypes(), ctx);
+                    yield new PipelineChain(outSrc, new ArrayList<>());
+                }
                 HashAggregateSink aggSink = new HashAggregateSink(
                         a.input().outputTypes(), a.groupKeyCols(), a.aggs(), a.outputTypes());
                 PipelineExecutor.execute(child.source, child.operators, aggSink, ctx);
@@ -181,6 +187,7 @@ public final class PhysicalPlanner {
         int aCount = a.aggs().size();
         for (int i = 0; i < aCount; i++) {
             com.duckdbj.plan.BoundExpr.AggSpec spec = a.aggs().get(i);
+            if (spec.distinct()) return null;
             switch (spec.func()) {
                 case COUNT_STAR -> {}
                 case COUNT -> {
@@ -281,7 +288,7 @@ public final class PhysicalPlanner {
         return out;
     }
 
-    private static final class BufferSource implements PhysicalSource {
+    static final class BufferSource implements PhysicalSource {
         private final ColumnarBuffer buf;
         private final int morsels;
         private static final int MORSEL_ROWS = VectorConstants.ROW_GROUP_SIZE;
