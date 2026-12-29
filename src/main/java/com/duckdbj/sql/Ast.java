@@ -74,7 +74,11 @@ public final class Ast {
     public record LikeExpr(Expr expr, String pattern, boolean negated) implements Expr {}
     public record InListExpr(Expr expr, List<Expr> values, boolean negated) implements Expr {}
     public record IsNullExpr(Expr expr, boolean negated) implements Expr {}
-    public record FuncCall(String name, List<Expr> args, boolean isStar) implements Expr {}
+    public record FuncCall(String name, List<Expr> args, boolean isStar, boolean distinct) implements Expr {
+        public FuncCall(String name, List<Expr> args, boolean isStar) {
+            this(name, args, isStar, false);
+        }
+    }
     public record ExtractExpr(String field, Expr expr) implements Expr {} // YEAR, MONTH, DAY
     public record CastExpr(Expr expr, DataType targetType) implements Expr {}
     public record CoalesceExpr(List<Expr> args) implements Expr {}

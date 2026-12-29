@@ -497,4 +497,48 @@ class SqlAndEngineUnitTest {
         }
         app.commit();
     }
+
+    @Test
+    void testDistinctAggregatesPositionalGroupByAndDateCoercion() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddl = "CREATE TABLE hits_mini (region INTEGER, uid BIGINT, dt DATE, url VARCHAR, w INTEGER)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            String[] inserts = {
+                    "INSERT INTO hits_mini VALUES (1, 100, DATE '2013-07-01', 'https://a.example/1', 1920)",
+                    "INSERT INTO hits_mini VALUES (1, 100, DATE '2013-07-15', 'https://a.example/2', 1920)",
+                    "INSERT INTO hits_mini VALUES (1, 200, DATE '2013-07-20', 'https://b.example/1', 1440)",
+                    "INSERT INTO hits_mini VALUES (1, NULL, DATE '2013-07-25', 'https://c.example/1', 1280)",
+                    "INSERT INTO hits_mini VALUES (2, 300, DATE '2013-06-30', 'https://d.example/1', 1024)",
+                    "INSERT INTO hits_mini VALUES (2, 300, DATE '2013-07-10', 'https://d.example/1', 2560)",
+                    "INSERT INTO hits_mini VALUES (3, NULL, DATE '2013-07-05', NULL, NULL)"
+            };
+            for (String ins : inserts) {
+                db.execute(ins);
+                st.execute(ins);
+            }
+
+            String[] queries = {
+                    "SELECT COUNT(DISTINCT uid) FROM hits_mini",
+                    "SELECT COUNT(DISTINCT uid), COUNT(*), AVG(w) FROM hits_mini WHERE dt > '2099-01-01'",
+                    "SELECT region, COUNT(DISTINCT uid) AS u FROM hits_mini GROUP BY region ORDER BY u DESC, region ASC",
+                    "SELECT region, SUM(w), COUNT(*) AS c, AVG(w), MIN(url), COUNT(DISTINCT uid) AS u FROM hits_mini GROUP BY 1 ORDER BY region",
+                    "SELECT 1, url, COUNT(*) AS c FROM hits_mini WHERE dt >= '2013-07-01' AND dt <= '2013-07-31' AND url IS NOT NULL GROUP BY 1, url ORDER BY c DESC, url ASC",
+                    "SELECT COUNT(*) FROM hits_mini WHERE dt BETWEEN '2013-07-01' AND '2013-07-20'"
+            };
+
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int threads : new int[]{1, 4}) {
+                    db.setThreads(threads);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + threads + "]", expected, actual);
+                }
+            }
+        }
+    }
 }
+

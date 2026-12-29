@@ -524,8 +524,9 @@ public final class Parser {
         if (match(Token.Kind.LPAREN)) {
             if (match(Token.Kind.STAR)) {
                 expect(Token.Kind.RPAREN);
-                return new Ast.FuncCall(name.toUpperCase(Locale.ROOT), List.of(), true);
+                return new Ast.FuncCall(name.toUpperCase(Locale.ROOT), List.of(), true, false);
             }
+            boolean distinct = match(Token.Kind.DISTINCT);
             List<Ast.Expr> args = new ArrayList<>();
             if (peek().kind() != Token.Kind.RPAREN) {
                 do {
@@ -533,7 +534,7 @@ public final class Parser {
                 } while (match(Token.Kind.COMMA));
             }
             expect(Token.Kind.RPAREN);
-            return new Ast.FuncCall(name.toUpperCase(Locale.ROOT), args, false);
+            return new Ast.FuncCall(name.toUpperCase(Locale.ROOT), args, false, distinct);
         }
         if (match(Token.Kind.DOT)) {
             if (match(Token.Kind.STAR)) {
