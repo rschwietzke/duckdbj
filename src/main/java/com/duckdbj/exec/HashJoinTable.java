@@ -20,7 +20,7 @@ import java.util.concurrent.Future;
  * Uses parallel disjoint-bucket linking when n >= 32,768 and threads > 1.
  */
 public final class HashJoinTable {
-    public enum Mode { DIRECT_INT, INT_KEY, LONG_KEY, GENERAL }
+    public enum Mode { DIRECT_INT, INT_KEY, LONG_KEY, STR_KEY, GENERAL }
 
     public Mode mode;
     public final DataType[] buildTypes;
@@ -38,6 +38,7 @@ public final class HashJoinTable {
     // Specialized key arrays & min/max + Bloom filter
     public int[] intKeys;
     public long[] longKeys;
+    public long[] strHashes;
     public int minInt = Integer.MAX_VALUE;
     public int maxInt = Integer.MIN_VALUE;
     public long minLong = Long.MAX_VALUE;
@@ -45,6 +46,10 @@ public final class HashJoinTable {
     public long[] bloom; // 64-bit word Bloom filter
     public int bloomMask;
     public boolean useBloom;
+
+    // Optional per-column dictionaries for low-cardinality (<= 4096 distinct) build VARCHAR payload columns
+    public byte[][][] buildDictValues;
+    public int[][] buildDictCodes;
 
     public HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload, boolean useBloom) {
         this(buildTypes, buildKeyCols, payload, useBloom, null);
@@ -61,6 +66,8 @@ public final class HashJoinTable {
             this.mode = Mode.INT_KEY;
         } else if (buildKeyCols.length == 1 && buildTypes[buildKeyCols[0]] == DataType.BIGINT) {
             this.mode = Mode.LONG_KEY;
+        } else if (buildKeyCols.length == 1 && buildTypes[buildKeyCols[0]] == DataType.VARCHAR) {
+            this.mode = Mode.STR_KEY;
         } else if (buildKeyCols.length == 2
                 && isIntOrDate(buildTypes[buildKeyCols[0]])
                 && isIntOrDate(buildTypes[buildKeyCols[1]])) {
@@ -69,6 +76,7 @@ public final class HashJoinTable {
             this.mode = Mode.GENERAL;
         }
         buildIndex(ctx);
+        buildPayloadDictionaries();
     }
 
     private static boolean isIntOrDate(DataType t) {
@@ -97,7 +105,7 @@ public final class HashJoinTable {
         this.intKeys = kCol;
 
         long range = (long) max - (long) min + 1L;
-        long maxAllowed = Math.min(16_000_000L, Math.max(131_072L, (long) valid * 16L));
+        long maxAllowed = Math.min(16_000_000L, Math.max(262_144L, (long) valid * 32L));
         if (range <= 0 || range > maxAllowed) {
             return false;
         }
@@ -154,6 +162,7 @@ public final class HashJoinTable {
         switch (mode) {
             case INT_KEY -> buildIntKey(n, buckets, threads, ctx);
             case LONG_KEY -> buildLongKey(n, buckets, threads, ctx);
+            case STR_KEY -> buildStrKey(n);
             case GENERAL -> {
                 for (int r = 0; r < n; r++) {
                     if (anyNull(r)) {
@@ -167,6 +176,103 @@ public final class HashJoinTable {
                 }
             }
             case DIRECT_INT -> throw new IllegalStateException();
+        }
+    }
+
+    private void buildStrKey(int n) {
+        int kc = buildKeyCols[0];
+        byte[] sb = payload.strBytes[kc];
+        int[] so = payload.strOffsets[kc];
+        int[] sl = payload.strLengths[kc];
+        boolean hasNulls = payload.nullBits[kc] != null;
+        long[] sh = new long[n];
+        this.strHashes = sh;
+
+        for (int r = 0; r < n; r++) {
+            if (hasNulls && !payload.isValid(kc, r)) {
+                next[r] = -1;
+                continue;
+            }
+            long h = StringColumnVector.hashBytes(sb, so[r], sl[r]);
+            sh[r] = h;
+            int b = ((int) h) & mask;
+            next[r] = head[b];
+            head[b] = r;
+            if (useBloom) {
+                int word = ((int) h) & bloomMask;
+                bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+            }
+        }
+    }
+
+    private void buildPayloadDictionaries() {
+        int n = payload.rowCount;
+        int cols = buildTypes.length;
+        this.buildDictValues = new byte[cols][][];
+        this.buildDictCodes = new int[cols][];
+        if (n == 0) return;
+
+        final int maxDict = 4096;
+        final int tableSize = 8192;
+        final int tableMask = tableSize - 1;
+
+        for (int c = 0; c < cols; c++) {
+            if (buildTypes[c] != DataType.VARCHAR) continue;
+            byte[] sb = payload.strBytes[c];
+            int[] so = payload.strOffsets[c];
+            int[] sl = payload.strLengths[c];
+            boolean hasNulls = payload.nullBits[c] != null;
+
+            int[] slots = new int[tableSize];
+            Arrays.fill(slots, -1);
+            int[] repRow = new int[maxDict];
+            long[] repHash = new long[maxDict];
+            int[] codes = new int[n];
+            int dictSize = 0;
+            boolean aborted = false;
+
+            for (int r = 0; r < n; r++) {
+                if (hasNulls && !payload.isValid(c, r)) {
+                    codes[r] = -1;
+                    continue;
+                }
+                int off = so[r];
+                int len = sl[r];
+                long h = StringColumnVector.hashBytes(sb, off, len);
+                int s = ((int) h) & tableMask;
+                int found = -1;
+                while (true) {
+                    int code = slots[s];
+                    if (code == -1) break;
+                    int rr = repRow[code];
+                    if (repHash[code] == h && sl[rr] == len
+                            && Arrays.equals(sb, so[rr], so[rr] + len, sb, off, off + len)) {
+                        found = code;
+                        break;
+                    }
+                    s = (s + 1) & tableMask;
+                }
+                if (found == -1) {
+                    if (dictSize >= maxDict) {
+                        aborted = true;
+                        break;
+                    }
+                    found = dictSize++;
+                    slots[s] = found;
+                    repRow[found] = r;
+                    repHash[found] = h;
+                }
+                codes[r] = found;
+            }
+            if (!aborted && dictSize > 0) {
+                byte[][] dict = new byte[dictSize][];
+                for (int d = 0; d < dictSize; d++) {
+                    int rr = repRow[d];
+                    dict[d] = Arrays.copyOfRange(sb, so[rr], so[rr] + sl[rr]);
+                }
+                this.buildDictValues[c] = dict;
+                this.buildDictCodes[c] = codes;
+            }
         }
     }
 

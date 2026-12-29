@@ -60,13 +60,26 @@ public final class PhysicalPlanner {
                 HashJoinBuildSink buildSink = new HashJoinBuildSink(j.build().outputTypes(), j.buildKeyCols());
                 PipelineExecutor.execute(buildChain.source, buildChain.operators, buildSink, ctx);
 
-                // 2. Attach probe operator onto PROBE pipeline
+                HashJoinTable ht = buildSink.hashTable();
+                if (ht.payload.rowCount == 0
+                        || ((ht.mode == HashJoinTable.Mode.DIRECT_INT || ht.mode == HashJoinTable.Mode.INT_KEY) && ht.minInt > ht.maxInt)
+                        || (ht.mode == HashJoinTable.Mode.LONG_KEY && ht.minLong > ht.maxLong)) {
+                    yield new PipelineChain(new BufferSource(new ColumnarBuffer(j.outputTypes(), 0)), new ArrayList<>());
+                }
+
+                // 2. Build PROBE pipeline and push dynamic build-side min/max bounds down to TableScanSource ZoneMaps
                 PipelineChain probeChain = buildPipeline(j.probe(), ctx);
+                pushDynamicJoinFilter(probeChain, j.probeKeyCols(), ht);
                 probeChain.operators.add(new HashJoinProbeOperator(
                         buildSink, j.probeKeyCols(), j.outputTypes(), j.residualFilter(), j.build().outputTypes().length));
                 yield probeChain;
             }
             case LogicalPlan.Aggregate a -> {
+                ColumnarBuffer metaBuf = tryExecuteMetadataAggregate(a);
+                if (metaBuf != null) {
+                    yield new PipelineChain(new BufferSource(metaBuf), new ArrayList<>());
+                }
+
                 // Execute input pipeline into HashAggregateSink
                 PipelineChain child = buildPipeline(a.input(), ctx);
                 HashAggregateSink aggSink = new HashAggregateSink(
@@ -91,6 +104,174 @@ public final class PhysicalPlanner {
                 yield new PipelineChain(new BufferSource(lim), new ArrayList<>());
             }
         };
+    }
+
+    /**
+     * Pushes dynamic build-side min/max range predicates down into the probe pipeline's base TableScanSource
+     * so footer-resident ZoneMaps can prune non-overlapping RowGroups before any disk I/O or scanning.
+     */
+    private static void pushDynamicJoinFilter(PipelineChain probeChain, int[] probeKeyCols, HashJoinTable ht) {
+        if (probeKeyCols.length != 1 || !(probeChain.source instanceof TableScanSource scan)) {
+            return;
+        }
+        int col = probeKeyCols[0];
+        for (int i = probeChain.operators.size() - 1; i >= 0; i--) {
+            PhysicalOperator op = probeChain.operators.get(i);
+            if (op instanceof FilterOperator) {
+                continue;
+            }
+            if (op instanceof HashJoinProbeOperator prevJoin) {
+                int bc = prevJoin.buildColCount();
+                if (col < bc) {
+                    return; // Key came from an earlier build side, not the base TableScanSource
+                }
+                col -= bc;
+            } else {
+                return;
+            }
+        }
+        DataType[] scanTypes = scan.outputTypes();
+        if (col < 0 || col >= scanTypes.length) {
+            return;
+        }
+        DataType colType = scanTypes[col];
+        if ((ht.mode == HashJoinTable.Mode.DIRECT_INT || ht.mode == HashJoinTable.Mode.INT_KEY)
+                && (colType == DataType.INTEGER || colType == DataType.DATE)
+                && ht.minInt <= ht.maxInt
+                && scan.shouldPushDynamicIntRange(col, ht.minInt, ht.maxInt)) {
+            com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", colType);
+            com.duckdbj.plan.BoundExpr.Const lo = colType == DataType.DATE
+                    ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.minInt)
+                    : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.minInt);
+            com.duckdbj.plan.BoundExpr.Const hi = colType == DataType.DATE
+                    ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.maxInt)
+                    : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.maxInt);
+            scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(ref, lo, hi, false));
+        } else if (ht.mode == HashJoinTable.Mode.LONG_KEY
+                && colType == DataType.BIGINT
+                && ht.minLong <= ht.maxLong
+                && scan.shouldPushDynamicLongRange(col, ht.minLong, ht.maxLong)) {
+            com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", DataType.BIGINT);
+            scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(
+                    ref,
+                    com.duckdbj.plan.BoundExpr.Const.ofLong(ht.minLong),
+                    com.duckdbj.plan.BoundExpr.Const.ofLong(ht.maxLong),
+                    false));
+        }
+    }
+
+    /**
+     * Answers unfiltered scalar COUNT(*), COUNT(col), and numeric/DATE MIN/MAX directly from
+     * RowGroup metadata & footer-resident ZoneMaps with zero disk I/O and zero column scanning.
+     */
+    private static ColumnarBuffer tryExecuteMetadataAggregate(LogicalPlan.Aggregate a) {
+        if (a.groupKeyCols().length != 0 || a.aggs().isEmpty()) {
+            return null;
+        }
+        if (!(a.input() instanceof LogicalPlan.Scan scan) || !scan.filters().isEmpty()) {
+            return null;
+        }
+        int aCount = a.aggs().size();
+        for (int i = 0; i < aCount; i++) {
+            com.duckdbj.plan.BoundExpr.AggSpec spec = a.aggs().get(i);
+            switch (spec.func()) {
+                case COUNT_STAR -> {}
+                case COUNT -> {
+                    if (!(spec.arg() instanceof com.duckdbj.plan.BoundExpr.ColRef)
+                            && !(spec.arg() instanceof com.duckdbj.plan.BoundExpr.Const)) {
+                        return null;
+                    }
+                }
+                case MIN, MAX -> {
+                    if (!(spec.arg() instanceof com.duckdbj.plan.BoundExpr.ColRef cr)) {
+                        return null;
+                    }
+                    DataType t = cr.type();
+                    if (t != DataType.INTEGER && t != DataType.DATE && t != DataType.BIGINT && t != DataType.DOUBLE) {
+                        return null;
+                    }
+                }
+                default -> {
+                    return null;
+                }
+            }
+        }
+
+        List<com.duckdbj.storage.RowGroup> rgs = scan.table().rowGroups();
+        long totalRows = 0L;
+        for (com.duckdbj.storage.RowGroup rg : rgs) {
+            totalRows += rg.rowCount;
+        }
+
+        ColumnarBuffer out = new ColumnarBuffer(a.outputTypes(), 1);
+        out.rowCount = 1;
+        int[] projCols = scan.projectedCols();
+
+        for (int i = 0; i < aCount; i++) {
+            com.duckdbj.plan.BoundExpr.AggSpec spec = a.aggs().get(i);
+            switch (spec.func()) {
+                case COUNT_STAR -> out.longCols[i][0] = totalRows;
+                case COUNT -> {
+                    if (spec.arg() instanceof com.duckdbj.plan.BoundExpr.Const c) {
+                        out.longCols[i][0] = c.isNull() ? 0L : totalRows;
+                    } else {
+                        int tableCol = projCols[((com.duckdbj.plan.BoundExpr.ColRef) spec.arg()).index()];
+                        long valid = 0L;
+                        for (com.duckdbj.storage.RowGroup rg : rgs) {
+                            valid += rg.zoneMaps[tableCol].validCount;
+                        }
+                        out.longCols[i][0] = valid;
+                    }
+                }
+                case MIN, MAX -> {
+                    boolean isMin = spec.func() == com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.MIN;
+                    com.duckdbj.plan.BoundExpr.ColRef cr = (com.duckdbj.plan.BoundExpr.ColRef) spec.arg();
+                    int tableCol = projCols[cr.index()];
+                    long valid = 0L;
+                    switch (cr.type()) {
+                        case INTEGER, DATE -> {
+                            int best = isMin ? Integer.MAX_VALUE : Integer.MIN_VALUE;
+                            for (com.duckdbj.storage.RowGroup rg : rgs) {
+                                com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[tableCol];
+                                if (zm.validCount == 0) continue;
+                                valid += zm.validCount;
+                                if (isMin) { if (zm.minInt < best) best = zm.minInt; }
+                                else { if (zm.maxInt > best) best = zm.maxInt; }
+                            }
+                            if (valid == 0L) out.setNull(i, 0);
+                            else out.intCols[i][0] = best;
+                        }
+                        case BIGINT -> {
+                            long best = isMin ? Long.MAX_VALUE : Long.MIN_VALUE;
+                            for (com.duckdbj.storage.RowGroup rg : rgs) {
+                                com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[tableCol];
+                                if (zm.validCount == 0) continue;
+                                valid += zm.validCount;
+                                if (isMin) { if (zm.minLong < best) best = zm.minLong; }
+                                else { if (zm.maxLong > best) best = zm.maxLong; }
+                            }
+                            if (valid == 0L) out.setNull(i, 0);
+                            else out.longCols[i][0] = best;
+                        }
+                        case DOUBLE -> {
+                            double best = isMin ? Double.POSITIVE_INFINITY : Double.NEGATIVE_INFINITY;
+                            for (com.duckdbj.storage.RowGroup rg : rgs) {
+                                com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[tableCol];
+                                if (zm.validCount == 0) continue;
+                                valid += zm.validCount;
+                                if (isMin) { if (zm.minDouble < best) best = zm.minDouble; }
+                                else { if (zm.maxDouble > best) best = zm.maxDouble; }
+                            }
+                            if (valid == 0L) out.setNull(i, 0);
+                            else out.doubleCols[i][0] = best;
+                        }
+                        default -> throw new IllegalStateException();
+                    }
+                }
+                default -> throw new IllegalStateException();
+            }
+        }
+        return out;
     }
 
     private static final class BufferSource implements PhysicalSource {

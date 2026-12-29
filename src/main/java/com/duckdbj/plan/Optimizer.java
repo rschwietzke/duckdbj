@@ -60,12 +60,16 @@ public final class Optimizer {
         int colCount;
         List<BoundExpr> localFilters = new ArrayList<>(); // column indices relative to plan's output
         double estRows;
+        double baseRows;
 
         JoinInput(LogicalPlan plan, int baseCol) {
             this.plan = plan;
             this.baseCol = baseCol;
             this.colCount = plan.outputTypes().length;
             this.estRows = plan.estimatedRows();
+            this.baseRows = (plan instanceof LogicalPlan.Scan s)
+                    ? Math.max(1.0, s.table().rowCount())
+                    : Math.max(1.0, plan.estimatedRows());
         }
     }
 
@@ -229,6 +233,25 @@ public final class Optimizer {
             colToEq[c] = rootToEq.computeIfAbsent(r, k -> rootToEq.size());
         }
         int numEq = rootToEq.size();
+
+        // Cap each equivalence class's maximum domain NDV by the smallest unfiltered base table in that class
+        // (e.g., YYYYMMDD date keys span 61k integers on a fact table, but the date dimension has only 2,557 rows!)
+        double[] eqDomainNdv = new double[numEq];
+        Arrays.fill(eqDomainNdv, Double.POSITIVE_INFINITY);
+        for (JoinInput ji : inputs) {
+            for (int c = 0; c < ji.colCount; c++) {
+                int g = ji.baseCol + c;
+                int eq = colToEq[g];
+                double unfiltNdv = estimateColNdv(ji.plan, c, ji.baseRows);
+                eqDomainNdv[eq] = Math.min(eqDomainNdv[eq], Math.min(ji.baseRows, unfiltNdv));
+            }
+        }
+        for (int g = 0; g < totalCols; g++) {
+            double dom = eqDomainNdv[colToEq[g]];
+            if (dom < colNdv[g]) {
+                colNdv[g] = dom;
+            }
+        }
 
         // Build optimal join tree via subset-DP (exact for n <= 10) or greedy fallback
         JoinBuildState finalState;
@@ -627,8 +650,12 @@ public final class Optimizer {
     private static LogicalPlan applyLocalFilters(LogicalPlan plan, List<BoundExpr> filters) {
         if (filters.isEmpty()) return plan;
         double sel = 1.0;
-        for (BoundExpr f : filters) {
-            sel *= estimateSelectivity(f);
+        if (plan instanceof LogicalPlan.Scan s) {
+            sel = estimateScanFilterSelectivity(s, filters);
+        } else {
+            for (BoundExpr f : filters) {
+                sel *= estimateSelectivity(f);
+            }
         }
         double estRows = Math.max(1.0, plan.estimatedRows() * sel);
         if (plan instanceof LogicalPlan.Scan s) {
@@ -661,6 +688,85 @@ public final class Optimizer {
             conj = conj == null ? f : new BoundExpr.Binary("AND", conj, f, DataType.BOOLEAN);
         }
         return new LogicalPlan.Filter(plan, conj, estRows);
+    }
+
+    private static double estimateScanFilterSelectivity(LogicalPlan.Scan s, List<BoundExpr> filters) {
+        int colCount = s.projectedCols().length;
+        int[] colLo = new int[colCount];
+        int[] colHi = new int[colCount];
+        boolean[] hasBounds = new boolean[colCount];
+        Arrays.fill(colLo, Integer.MIN_VALUE);
+        Arrays.fill(colHi, Integer.MAX_VALUE);
+
+        double sel = 1.0;
+        for (BoundExpr f : filters) {
+            if (f instanceof BoundExpr.Binary b && b.left() instanceof BoundExpr.ColRef cr
+                    && b.right() instanceof BoundExpr.Const cv && !cv.isNull()
+                    && (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE)) {
+                String op = b.op();
+                if (op.equals(">=") || op.equals(">") || op.equals("<=") || op.equals("<")) {
+                    int v = cv.asInt();
+                    int c = cr.index();
+                    if (op.equals(">=")) colLo[c] = Math.max(colLo[c], v);
+                    else if (op.equals(">") && v < Integer.MAX_VALUE) colLo[c] = Math.max(colLo[c], v + 1);
+                    else if (op.equals("<=")) colHi[c] = Math.min(colHi[c], v);
+                    else if (op.equals("<") && v > Integer.MIN_VALUE) colHi[c] = Math.min(colHi[c], v - 1);
+                    hasBounds[c] = true;
+                    continue;
+                }
+                if (op.equals("=")) {
+                    int[] mm = scanIntMinMax(s, cr.index());
+                    if (mm != null) {
+                        double span = Math.max(1.0, (double) mm[1] - (double) mm[0] + 1.0);
+                        sel *= Math.min(1.0, Math.max(0.001, 1.0 / span));
+                        continue;
+                    }
+                }
+            } else if (f instanceof BoundExpr.Between bt && !bt.negated()
+                    && bt.expr() instanceof BoundExpr.ColRef cr
+                    && bt.low() instanceof BoundExpr.Const lo && !lo.isNull()
+                    && bt.high() instanceof BoundExpr.Const hi && !hi.isNull()
+                    && (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE)) {
+                int c = cr.index();
+                colLo[c] = Math.max(colLo[c], lo.asInt());
+                colHi[c] = Math.min(colHi[c], hi.asInt());
+                hasBounds[c] = true;
+                continue;
+            }
+            sel *= estimateSelectivity(f);
+        }
+        for (int c = 0; c < colCount; c++) {
+            if (!hasBounds[c]) continue;
+            int[] mm = scanIntMinMax(s, c);
+            if (mm == null) {
+                sel *= 0.25;
+                continue;
+            }
+            int lo = Math.max(mm[0], colLo[c]);
+            int hi = Math.min(mm[1], colHi[c]);
+            if (lo > hi) {
+                sel *= 0.001;
+            } else {
+                double full = Math.max(1.0, (double) mm[1] - (double) mm[0] + 1.0);
+                double kept = (double) hi - (double) lo + 1.0;
+                sel *= Math.min(1.0, Math.max(0.001, kept / full));
+            }
+        }
+        return sel;
+    }
+
+    private static int[] scanIntMinMax(LogicalPlan.Scan s, int projIdx) {
+        int schemaCol = s.projectedCols()[projIdx];
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
+        for (com.duckdbj.storage.RowGroup rg : s.table().rowGroups()) {
+            com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[schemaCol];
+            if (zm.validCount > 0) {
+                if (zm.minInt < min) min = zm.minInt;
+                if (zm.maxInt > max) max = zm.maxInt;
+            }
+        }
+        return min <= max ? new int[]{min, max} : null;
     }
 
     private static double estimateSelectivity(BoundExpr pred) {

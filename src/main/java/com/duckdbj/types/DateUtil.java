@@ -5,6 +5,15 @@ package com.duckdbj.types;
  * Algorithms adapted from Howard Hinnant's civil-from-days / days-from-civil.
  */
 public final class DateUtil {
+    private static final int LUT_SIZE = 47847; // 1970-01-01 .. 2100-12-31
+    private static final short[] YEAR_LUT = new short[LUT_SIZE];
+
+    static {
+        for (int d = 0; d < LUT_SIZE; d++) {
+            YEAR_LUT[d] = (short) extractYearSlow(d);
+        }
+    }
+
     private DateUtil() {}
 
     public static int daysFromCivil(int y, int m, int d) {
@@ -17,6 +26,13 @@ public final class DateUtil {
     }
 
     public static int extractYear(int epochDays) {
+        if ((epochDays & 0xFFFFFFFFL) < LUT_SIZE) {
+            return YEAR_LUT[epochDays];
+        }
+        return extractYearSlow(epochDays);
+    }
+
+    private static int extractYearSlow(int epochDays) {
         int z = epochDays + 719468;
         int era = (z >= 0 ? z : z - 146096) / 146097;
         int doe = z - era * 146097;

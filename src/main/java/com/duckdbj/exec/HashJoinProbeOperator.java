@@ -33,6 +33,10 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
         this.buildColCount = buildColCount;
     }
 
+    public int buildColCount() {
+        return buildColCount;
+    }
+
     @Override
     public LocalState createLocalState(ExecutionContext ctx) {
         HashJoinTable ht = buildSink.hashTable();
@@ -49,6 +53,10 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
         final int[] matchBuild = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         final int[] matchProbe = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         int matchCount = 0;
+
+        // Per-dictionary probe cache for STR_KEY joins
+        byte[][] lastProbeDict;
+        long[] probeDictHashes;
 
         ProbeState(HashJoinTable ht, DataChunk out, SelectionVector selScratch, boolean simd) {
             this.ht = ht;
@@ -128,15 +136,38 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                     }
                     case VARCHAR -> {
                         StringColumnVector sv = (StringColumnVector) dst;
-                        byte[] sb = payload.strBytes[c];
-                        int[] so = payload.strOffsets[c];
-                        int[] sl = payload.strLengths[c];
-                        for (int i = 0; i < m; i++) {
-                            int br = mb[i];
-                            if (hasNulls && !payload.isValid(c, br)) {
-                                sv.validity.setNull(i, sv.capacity);
+                        byte[][] bDict = ht.buildDictValues != null ? ht.buildDictValues[c] : null;
+                        if (bDict != null) {
+                            int[] bCodes = ht.buildDictCodes[c];
+                            sv.isDictionaryEncoded = true;
+                            sv.dictValues = bDict;
+                            sv.dictSize = bDict.length;
+                            sv.ensureDictCodes(m);
+                            int[] dc = sv.dictCodes;
+                            if (!hasNulls) {
+                                for (int i = 0; i < m; i++) dc[i] = bCodes[mb[i]];
                             } else {
-                                sv.setString(i, sb, so[br], sl[br]);
+                                for (int i = 0; i < m; i++) {
+                                    int code = bCodes[mb[i]];
+                                    if (code < 0) {
+                                        dc[i] = 0;
+                                        sv.validity.setNull(i, sv.capacity);
+                                    } else {
+                                        dc[i] = code;
+                                    }
+                                }
+                            }
+                        } else {
+                            byte[] sb = payload.strBytes[c];
+                            int[] so = payload.strOffsets[c];
+                            int[] sl = payload.strLengths[c];
+                            for (int i = 0; i < m; i++) {
+                                int br = mb[i];
+                                if (hasNulls && !payload.isValid(c, br)) {
+                                    sv.validity.setNull(i, sv.capacity);
+                                } else {
+                                    sv.setString(i, sb, so[br], sl[br]);
+                                }
                             }
                         }
                     }
@@ -205,12 +236,34 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                     case VARCHAR -> {
                         StringColumnVector ssv = (StringColumnVector) src;
                         StringColumnVector dsv = (StringColumnVector) dst;
-                        for (int i = 0; i < m; i++) {
-                            int pr = mp[i];
-                            if (!allValid && !ssv.validity.isValid(pr)) {
-                                dsv.validity.setNull(i, dsv.capacity);
+                        if (ssv.isDictionaryEncoded) {
+                            dsv.isDictionaryEncoded = true;
+                            dsv.dictValues = ssv.dictValues;
+                            dsv.dictSize = ssv.dictSize;
+                            dsv.ensureDictCodes(m);
+                            int[] sc = ssv.dictCodes;
+                            int[] dc = dsv.dictCodes;
+                            if (allValid) {
+                                for (int i = 0; i < m; i++) dc[i] = sc[mp[i]];
                             } else {
-                                dsv.setString(i, ssv.getBytesRef(pr), ssv.getOffset(pr), ssv.getLength(pr));
+                                for (int i = 0; i < m; i++) {
+                                    int pr = mp[i];
+                                    if (!ssv.validity.isValid(pr)) {
+                                        dc[i] = 0;
+                                        dsv.validity.setNull(i, dsv.capacity);
+                                    } else {
+                                        dc[i] = sc[pr];
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int i = 0; i < m; i++) {
+                                int pr = mp[i];
+                                if (!allValid && !ssv.validity.isValid(pr)) {
+                                    dsv.validity.setNull(i, dsv.capacity);
+                                } else {
+                                    dsv.setString(i, ssv.getBytesRef(pr), ssv.getOffset(pr), ssv.getLength(pr));
+                                }
                             }
                         }
                     }
@@ -365,6 +418,79 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                             int br = head[((int) h) & mask];
                             while (br != -1) {
                                 if (bKeys[br] == k) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = pr;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        flushBatch(probe, next);
+                                    }
+                                }
+                                br = nextArr[br];
+                            }
+                        }
+                    }
+                }
+                case STR_KEY -> {
+                    int[] head = ht.head;
+                    int[] nextArr = ht.next;
+                    int mask = ht.mask;
+                    int bkc = ht.buildKeyCols[0];
+                    byte[] bBytes = ht.payload.strBytes[bkc];
+                    int[] bOff = ht.payload.strOffsets[bkc];
+                    int[] bLen = ht.payload.strLengths[bkc];
+                    long[] bHashes = ht.strHashes;
+                    boolean bloom = ht.useBloom;
+
+                    StringColumnVector sv = (StringColumnVector) probe.vectors[probeKeyCols[0]];
+                    boolean probeAllValid = sv.validity.allValid;
+                    if (sv.isDictionaryEncoded) {
+                        byte[][] pd = sv.dictValues;
+                        int ds = sv.dictSize;
+                        if (lastProbeDict != pd || probeDictHashes == null || probeDictHashes.length < ds) {
+                            long[] dh = new long[ds];
+                            for (int d = 0; d < ds; d++) {
+                                dh[d] = StringColumnVector.hashBytes(pd[d], 0, pd[d].length);
+                            }
+                            probeDictHashes = dh;
+                            lastProbeDict = pd;
+                        }
+                        int[] codes = sv.dictCodes;
+                        long[] dh = probeDictHashes;
+                        for (int i = 0; i < n; i++) {
+                            int pr = idx != null ? idx[i] : i;
+                            if (!probeAllValid && !sv.validity.isValid(pr)) continue;
+                            int code = codes[pr];
+                            long h = dh[code];
+                            if (bloom && !ht.probeBloomLong(h)) continue;
+                            byte[] pb = pd[code];
+                            int plen = pb.length;
+                            int br = head[((int) h) & mask];
+                            while (br != -1) {
+                                if (bHashes[br] == h && bLen[br] == plen
+                                        && java.util.Arrays.equals(bBytes, bOff[br], bOff[br] + plen, pb, 0, plen)) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = pr;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        flushBatch(probe, next);
+                                    }
+                                }
+                                br = nextArr[br];
+                            }
+                        }
+                    } else {
+                        byte[] pBytes = sv.bytes;
+                        int[] pOff = sv.offsets;
+                        int[] pLen = sv.lengths;
+                        for (int i = 0; i < n; i++) {
+                            int pr = idx != null ? idx[i] : i;
+                            if (!probeAllValid && !sv.validity.isValid(pr)) continue;
+                            int off = pOff[pr];
+                            int len = pLen[pr];
+                            long h = StringColumnVector.hashBytes(pBytes, off, len);
+                            if (bloom && !ht.probeBloomLong(h)) continue;
+                            int br = head[((int) h) & mask];
+                            while (br != -1) {
+                                if (bHashes[br] == h && bLen[br] == len
+                                        && java.util.Arrays.equals(bBytes, bOff[br], bOff[br] + len, pBytes, off, off + len)) {
                                     mb[matchCount] = br;
                                     mp[matchCount] = pr;
                                     if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {

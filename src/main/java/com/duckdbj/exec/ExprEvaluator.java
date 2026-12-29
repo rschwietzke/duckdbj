@@ -81,6 +81,9 @@ public final class ExprEvaluator {
                     if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
                         n = SimdKernels.filterIntRange(((IntColumnVector) v).data, chunk.count,
                                 lo.asInt(), true, hi.asInt(), true, scratch.indices, simd);
+                    } else if (cr.type() == DataType.BIGINT) {
+                        n = SimdKernels.filterLongRange(((LongColumnVector) v).data, chunk.count,
+                                lo.asLong(), true, hi.asLong(), true, scratch.indices, simd);
                     } else if (cr.type() == DataType.DOUBLE) {
                         n = SimdKernels.filterDoubleRange(((DoubleColumnVector) v).data, chunk.count,
                                 lo.asDouble(), true, hi.asDouble(), true, scratch.indices, simd);
@@ -101,6 +104,9 @@ public final class ExprEvaluator {
                         if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
                             n = SimdKernels.filterIntCmp(((IntColumnVector) v).data, chunk.count,
                                     c.asInt(), cmp, scratch.indices, simd);
+                        } else if (cr.type() == DataType.BIGINT) {
+                            n = SimdKernels.filterLongCmp(((LongColumnVector) v).data, chunk.count,
+                                    c.asLong(), cmp, scratch.indices, simd);
                         } else if (cr.type() == DataType.DOUBLE) {
                             n = SimdKernels.filterDoubleCmp(((DoubleColumnVector) v).data, chunk.count,
                                     c.asDouble(), cmp, scratch.indices, simd);
@@ -111,13 +117,7 @@ public final class ExprEvaluator {
                 }
             } else if (pred instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
                 StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
-                int out = 0;
-                for (int i = 0; i < chunk.count; i++) {
-                    if (sv.validity.isValid(i) && evalLike(sv, i, lk)) {
-                        scratch.indices[out++] = i;
-                    }
-                }
-                n = out;
+                n = filterStringLikeDense(sv, chunk.count, lk, scratch.indices);
             }
             if (n >= 0) {
                 if (n == chunk.count) {
@@ -150,6 +150,14 @@ public final class ExprEvaluator {
                             int val = d[r];
                             if (val >= lv && val <= hv) outIdx[out++] = r;
                         }
+                    } else if (cr.type() == DataType.BIGINT) {
+                        long[] d = ((LongColumnVector) v).data;
+                        long lv = lo.asLong(), hv = hi.asLong();
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            long val = d[r];
+                            if (val >= lv && val <= hv) outIdx[out++] = r;
+                        }
                     } else if (cr.type() == DataType.DOUBLE) {
                         double[] d = ((DoubleColumnVector) v).data;
                         double lv = lo.asDouble(), hv = hi.asDouble();
@@ -176,6 +184,8 @@ public final class ExprEvaluator {
                     if (v.validity.allValid) {
                         if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
                             out = filterIntCmpSel(((IntColumnVector) v).data, inIdx, cnt, c.asInt(), cmp, outIdx);
+                        } else if (cr.type() == DataType.BIGINT) {
+                            out = filterLongCmpSel(((LongColumnVector) v).data, inIdx, cnt, c.asLong(), cmp, outIdx);
                         } else if (cr.type() == DataType.DOUBLE) {
                             out = filterDoubleCmpSel(((DoubleColumnVector) v).data, inIdx, cnt, c.asDouble(), cmp, outIdx);
                         } else if (cr.type() == DataType.VARCHAR && (cmp == 0 || cmp == 1)) {
@@ -183,6 +193,9 @@ public final class ExprEvaluator {
                         }
                     }
                 }
+            } else if (pred instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
+                StringColumnVector sv = (StringColumnVector) chunk.vectors[cr.index()];
+                out = filterStringLikeSel(sv, inIdx, cnt, lk, outIdx);
             }
             if (out >= 0) {
                 scratch.size = out;
@@ -232,6 +245,19 @@ public final class ExprEvaluator {
         return out;
     }
 
+    private static int filterLongCmpSel(long[] d, int[] inIdx, int cnt, long val, int cmp, int[] outIdx) {
+        int out = 0;
+        switch (cmp) {
+            case 0 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] == val) outIdx[out++] = r; } }
+            case 1 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] != val) outIdx[out++] = r; } }
+            case 2 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] < val) outIdx[out++] = r; } }
+            case 3 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] <= val) outIdx[out++] = r; } }
+            case 4 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] > val) outIdx[out++] = r; } }
+            case 5 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] >= val) outIdx[out++] = r; } }
+        }
+        return out;
+    }
+
     private static int filterDoubleCmpSel(double[] d, int[] inIdx, int cnt, double val, int cmp, int[] outIdx) {
         int out = 0;
         switch (cmp) {
@@ -241,6 +267,84 @@ public final class ExprEvaluator {
             case 3 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] <= val) outIdx[out++] = r; } }
             case 4 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] > val) outIdx[out++] = r; } }
             case 5 -> { for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (d[r] >= val) outIdx[out++] = r; } }
+        }
+        return out;
+    }
+
+    public static boolean evalLikeBytes(byte[] b, BoundExpr.Like lk) {
+        boolean matched = matchLikeBytes(b, 0, b.length, lk.needle(), lk.kind());
+        return lk.negated() != matched;
+    }
+
+    private static int filterStringLikeDense(StringColumnVector sv, int count, BoundExpr.Like lk, int[] outIdx) {
+        int out = 0;
+        if (sv.isDictionaryEncoded) {
+            int ds = sv.dictSize;
+            boolean[] match = new boolean[ds];
+            int matchCnt = 0;
+            for (int d = 0; d < ds; d++) {
+                if (evalLikeBytes(sv.dictValues[d], lk)) {
+                    match[d] = true;
+                    matchCnt++;
+                }
+            }
+            if (matchCnt == 0) return 0;
+            int[] codes = sv.dictCodes;
+            if (sv.validity.allValid) {
+                if (matchCnt == ds) return count;
+                for (int i = 0; i < count; i++) {
+                    if (match[codes[i]]) outIdx[out++] = i;
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    if (sv.validity.isValid(i) && match[codes[i]]) outIdx[out++] = i;
+                }
+            }
+            return out;
+        }
+        if (sv.validity.allValid) {
+            for (int i = 0; i < count; i++) {
+                if (evalLike(sv, i, lk)) outIdx[out++] = i;
+            }
+        } else {
+            for (int i = 0; i < count; i++) {
+                if (sv.validity.isValid(i) && evalLike(sv, i, lk)) outIdx[out++] = i;
+            }
+        }
+        return out;
+    }
+
+    private static int filterStringLikeSel(StringColumnVector sv, int[] inIdx, int cnt, BoundExpr.Like lk, int[] outIdx) {
+        int out = 0;
+        if (sv.isDictionaryEncoded) {
+            int ds = sv.dictSize;
+            boolean[] match = new boolean[ds];
+            int matchCnt = 0;
+            for (int d = 0; d < ds; d++) {
+                if (evalLikeBytes(sv.dictValues[d], lk)) {
+                    match[d] = true;
+                    matchCnt++;
+                }
+            }
+            if (matchCnt == 0) return 0;
+            int[] codes = sv.dictCodes;
+            if (sv.validity.allValid) {
+                if (matchCnt == ds) { System.arraycopy(inIdx, 0, outIdx, 0, cnt); return cnt; }
+                for (int i = 0; i < cnt; i++) {
+                    int r = inIdx[i];
+                    if (match[codes[r]]) outIdx[out++] = r;
+                }
+            } else {
+                for (int i = 0; i < cnt; i++) {
+                    int r = inIdx[i];
+                    if (sv.validity.isValid(r) && match[codes[r]]) outIdx[out++] = r;
+                }
+            }
+            return out;
+        }
+        for (int i = 0; i < cnt; i++) {
+            int r = inIdx[i];
+            if (sv.validity.isValid(r) && evalLike(sv, r, lk)) outIdx[out++] = r;
         }
         return out;
     }
@@ -570,6 +674,20 @@ public final class ExprEvaluator {
             }
         }
 
+        // Fast path for non-null INTEGER binary expressions (e.g. lo_extendedprice * lo_discount, lo_revenue - lo_supplycost)
+        if (out.type == DataType.INTEGER && expr instanceof BoundExpr.Binary b) {
+            if (evalIntBinaryFast(b, input, sel, count, ((IntColumnVector) out).data)) {
+                return;
+            }
+        }
+
+        // Fast path for dictionary-emitting VARCHAR CASE WHEN (e.g. 1BRC_Q4 climate bands, CB_Q39 traffic flow)
+        if (out.type == DataType.VARCHAR && expr instanceof BoundExpr.Case cs) {
+            if (evalVarcharCaseDictFast(cs, input, sel, count, (StringColumnVector) out)) {
+                return;
+            }
+        }
+
         int[] idx = sel != null ? sel.indices : null;
         switch (out.type) {
             case INTEGER, DATE -> {
@@ -622,6 +740,245 @@ public final class ExprEvaluator {
                 }
             }
         }
+    }
+
+    private static final ThreadLocal<java.util.IdentityHashMap<BoundExpr.Case, byte[][]>> CONST_CASE_DICT_CACHE =
+            ThreadLocal.withInitial(java.util.IdentityHashMap::new);
+
+    private static boolean evalIntBinaryFast(BoundExpr.Binary b, DataChunk input, SelectionVector sel, int count, int[] dst) {
+        String op = b.op();
+        if (!op.equals("+") && !op.equals("-") && !op.equals("*")) return false;
+        int[] idx = sel != null ? sel.indices : null;
+        if (b.left() instanceof BoundExpr.ColRef lc && b.right() instanceof BoundExpr.ColRef rc
+                && (lc.type() == DataType.INTEGER || lc.type() == DataType.DATE)
+                && (rc.type() == DataType.INTEGER || rc.type() == DataType.DATE)) {
+            IntColumnVector lv = (IntColumnVector) input.vectors[lc.index()];
+            IntColumnVector rv = (IntColumnVector) input.vectors[rc.index()];
+            if (!lv.validity.allValid || !rv.validity.allValid) return false;
+            int[] a = lv.data, c = rv.data;
+            if (idx == null) {
+                switch (op) {
+                    case "+" -> { for (int i = 0; i < count; i++) dst[i] = a[i] + c[i]; }
+                    case "-" -> { for (int i = 0; i < count; i++) dst[i] = a[i] - c[i]; }
+                    case "*" -> { for (int i = 0; i < count; i++) dst[i] = a[i] * c[i]; }
+                }
+            } else {
+                switch (op) {
+                    case "+" -> { for (int i = 0; i < count; i++) { int r = idx[i]; dst[i] = a[r] + c[r]; } }
+                    case "-" -> { for (int i = 0; i < count; i++) { int r = idx[i]; dst[i] = a[r] - c[r]; } }
+                    case "*" -> { for (int i = 0; i < count; i++) { int r = idx[i]; dst[i] = a[r] * c[r]; } }
+                }
+            }
+            return true;
+        }
+        if (b.left() instanceof BoundExpr.ColRef lc && b.right() instanceof BoundExpr.Const rc && !rc.isNull()
+                && (lc.type() == DataType.INTEGER || lc.type() == DataType.DATE)) {
+            IntColumnVector lv = (IntColumnVector) input.vectors[lc.index()];
+            if (!lv.validity.allValid) return false;
+            int[] a = lv.data;
+            int cv = rc.asInt();
+            if (idx == null) {
+                switch (op) {
+                    case "+" -> { for (int i = 0; i < count; i++) dst[i] = a[i] + cv; }
+                    case "-" -> { for (int i = 0; i < count; i++) dst[i] = a[i] - cv; }
+                    case "*" -> { for (int i = 0; i < count; i++) dst[i] = a[i] * cv; }
+                }
+            } else {
+                switch (op) {
+                    case "+" -> { for (int i = 0; i < count; i++) dst[i] = a[idx[i]] + cv; }
+                    case "-" -> { for (int i = 0; i < count; i++) dst[i] = a[idx[i]] - cv; }
+                    case "*" -> { for (int i = 0; i < count; i++) dst[i] = a[idx[i]] * cv; }
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean evalVarcharCaseDictFast(BoundExpr.Case cs, DataChunk input, SelectionVector sel,
+                                                   int count, StringColumnVector out) {
+        int bCount = cs.branches().size();
+        if (bCount == 0 || bCount > 64) return false;
+
+        // Pattern 1: All branches (and optional ELSE) are non-null constant VARCHARs -> emit stable dictionary!
+        boolean allConst = true;
+        for (int b = 0; b < bCount; b++) {
+            BoundExpr res = cs.branches().get(b).result();
+            if (!(res instanceof BoundExpr.Const c) || c.isNull() || c.type() != DataType.VARCHAR) {
+                allConst = false;
+                break;
+            }
+        }
+        boolean hasElse = cs.elseExpr() != null;
+        if (allConst && hasElse) {
+            if (!(cs.elseExpr() instanceof BoundExpr.Const ec) || ec.isNull() || ec.type() != DataType.VARCHAR) {
+                allConst = false;
+            }
+        }
+
+        int[] idx = sel != null ? sel.indices : null;
+        if (allConst) {
+            java.util.IdentityHashMap<BoundExpr.Case, byte[][]> cache = CONST_CASE_DICT_CACHE.get();
+            byte[][] dict = cache.get(cs);
+            if (dict == null) {
+                if (cache.size() >= 64) cache.clear();
+                int dictLen = hasElse ? bCount + 1 : bCount;
+                dict = new byte[dictLen][];
+                for (int b = 0; b < bCount; b++) {
+                    dict[b] = ((BoundExpr.Const) cs.branches().get(b).result()).stringBytes();
+                }
+                if (hasElse) {
+                    dict[bCount] = ((BoundExpr.Const) cs.elseExpr()).stringBytes();
+                }
+                cache.put(cs, dict);
+            }
+            out.isDictionaryEncoded = true;
+            out.dictValues = dict;
+            out.dictSize = dict.length;
+            out.ensureDictCodes(count);
+            int[] codes = out.dictCodes;
+
+            // Ultra-fast specialization: all branch conditions compare the same non-null DOUBLE column against constants
+            if (tryEvalDoubleThresholdCase(cs, input, idx, count, hasElse, bCount, codes, out)) {
+                return true;
+            }
+
+            // General predicate evaluation into dictionary codes (zero string copying!)
+            for (int i = 0; i < count; i++) {
+                int r = idx != null ? idx[i] : i;
+                int matched = -1;
+                for (int b = 0; b < bCount; b++) {
+                    if (evalTriStateRow(cs.branches().get(b).cond(), input, r) == TRUE) {
+                        matched = b;
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    codes[i] = matched;
+                } else if (hasElse) {
+                    codes[i] = bCount;
+                } else {
+                    codes[i] = 0;
+                    out.validity.setNull(i, out.capacity);
+                }
+            }
+            return true;
+        }
+
+        // Pattern 2: CASE WHEN cond THEN dictCol ELSE constStr END (e.g. ClickBench Q39 traffic source)
+        if (bCount == 1 && hasElse
+                && cs.branches().get(0).result() instanceof BoundExpr.ColRef colRes
+                && cs.elseExpr() instanceof BoundExpr.Const elseConst && !elseConst.isNull()
+                && input.vectors[colRes.index()] instanceof StringColumnVector srcSv
+                && srcSv.isDictionaryEncoded && srcSv.dictSize < 4096 && srcSv.validity.allValid) {
+            byte[] elseBytes = elseConst.stringBytes();
+            int elseCode = -1;
+            for (int d = 0; d < srcSv.dictSize; d++) {
+                if (Arrays.equals(srcSv.dictValues[d], elseBytes)) {
+                    elseCode = d;
+                    break;
+                }
+            }
+            byte[][] dict;
+            if (elseCode >= 0) {
+                dict = srcSv.dictValues;
+            } else {
+                elseCode = srcSv.dictSize;
+                dict = Arrays.copyOf(srcSv.dictValues, srcSv.dictSize + 1);
+                dict[elseCode] = elseBytes;
+            }
+            out.isDictionaryEncoded = true;
+            out.dictValues = dict;
+            out.dictSize = dict.length;
+            out.ensureDictCodes(count);
+            int[] dstCodes = out.dictCodes;
+            int[] srcCodes = srcSv.dictCodes;
+            BoundExpr cond = cs.branches().get(0).cond();
+            for (int i = 0; i < count; i++) {
+                int r = idx != null ? idx[i] : i;
+                dstCodes[i] = (evalTriStateRow(cond, input, r) == TRUE) ? srcCodes[r] : elseCode;
+            }
+            return true;
+        }
+
+        return false;
+    }
+
+    private static boolean tryEvalDoubleThresholdCase(BoundExpr.Case cs, DataChunk input, int[] idx, int count,
+                                                      boolean hasElse, int bCount, int[] codes, StringColumnVector out) {
+        int colIdx = -1;
+        int[] cmpOps = new int[bCount];
+        double[] thresholds = new double[bCount];
+        for (int b = 0; b < bCount; b++) {
+            BoundExpr cond = cs.branches().get(b).cond();
+            if (!(cond instanceof BoundExpr.Binary bin)) return false;
+            int op = cmpOpCode(bin.op());
+            if (op < 0) return false;
+            BoundExpr.ColRef cr;
+            BoundExpr.Const c;
+            if (bin.left() instanceof BoundExpr.ColRef lcr && bin.right() instanceof BoundExpr.Const rc && !rc.isNull()) {
+                cr = lcr; c = rc;
+            } else if (bin.left() instanceof BoundExpr.Const lc && !lc.isNull() && bin.right() instanceof BoundExpr.ColRef rcr) {
+                cr = rcr; c = lc; op = flipCmpOp(op);
+            } else {
+                return false;
+            }
+            if (cr.type() != DataType.DOUBLE) return false;
+            if (colIdx == -1) colIdx = cr.index();
+            else if (colIdx != cr.index()) return false;
+            cmpOps[b] = op;
+            thresholds[b] = c.asDouble();
+        }
+        DoubleColumnVector dv = (DoubleColumnVector) input.vectors[colIdx];
+        if (!dv.validity.allValid) return false;
+        double[] data = dv.data;
+
+        // Ultra-hot specialization: 3 consecutive '<' thresholds + ELSE (e.g. 1BRC_Q4 climate bands!)
+        if (hasElse && bCount == 3 && cmpOps[0] == 2 && cmpOps[1] == 2 && cmpOps[2] == 2) {
+            double t0 = thresholds[0], t1 = thresholds[1], t2 = thresholds[2];
+            if (idx == null) {
+                for (int i = 0; i < count; i++) {
+                    double v = data[i];
+                    codes[i] = v < t0 ? 0 : (v < t1 ? 1 : (v < t2 ? 2 : 3));
+                }
+            } else {
+                for (int i = 0; i < count; i++) {
+                    double v = data[idx[i]];
+                    codes[i] = v < t0 ? 0 : (v < t1 ? 1 : (v < t2 ? 2 : 3));
+                }
+            }
+            return true;
+        }
+
+        for (int i = 0; i < count; i++) {
+            double v = data[idx != null ? idx[i] : i];
+            int matched = -1;
+            for (int b = 0; b < bCount; b++) {
+                double th = thresholds[b];
+                boolean ok = switch (cmpOps[b]) {
+                    case 0 -> v == th;
+                    case 1 -> v != th;
+                    case 2 -> v < th;
+                    case 3 -> v <= th;
+                    case 4 -> v > th;
+                    case 5 -> v >= th;
+                    default -> false;
+                };
+                if (ok) {
+                    matched = b;
+                    break;
+                }
+            }
+            if (matched >= 0) {
+                codes[i] = matched;
+            } else if (hasElse) {
+                codes[i] = bCount;
+            } else {
+                codes[i] = 0;
+                out.validity.setNull(i, out.capacity);
+            }
+        }
+        return true;
     }
 
     private static boolean isVectorizableDoubleExpr(BoundExpr expr, DataChunk input) {

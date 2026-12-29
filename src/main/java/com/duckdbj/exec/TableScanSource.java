@@ -21,15 +21,74 @@ public final class TableScanSource implements PhysicalSource {
     private final Table table;
     private final int[] projectedCols;
     private final DataType[] outputTypes;
-    private final List<BoundExpr> filters;
-    private final int[] filterColIndices;
-    private final boolean[] bypassPool; // non-null when disk-backed; true -> stream via DecodeScratch on pool miss
+    private List<BoundExpr> filters;
+    private int[] filterColIndices;
+    private boolean[] bypassPool; // non-null when disk-backed; true -> stream via DecodeScratch on pool miss
 
     public TableScanSource(Table table, int[] projectedCols, DataType[] outputTypes, List<BoundExpr> filters) {
         this.table = table;
         this.projectedCols = projectedCols;
         this.outputTypes = outputTypes;
-        this.filters = optimizeFilters(filters);
+        rebuildFilters(filters);
+    }
+
+    public DataType[] outputTypes() {
+        return outputTypes;
+    }
+
+    public boolean shouldPushDynamicIntRange(int projCol, int lo, int hi) {
+        int tableCol = projectedCols[projCol];
+        int gMin = Integer.MAX_VALUE;
+        int gMax = Integer.MIN_VALUE;
+        int skipped = 0;
+        for (RowGroup rg : table.rowGroups()) {
+            com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[tableCol];
+            if (zm.validCount == 0) continue;
+            if (zm.minInt < gMin) gMin = zm.minInt;
+            if (zm.maxInt > gMax) gMax = zm.maxInt;
+            if (zm.canSkipIntRange(lo, true, hi, true)) skipped++;
+        }
+        if (skipped > 0) return true;
+        if (gMin > gMax) return false;
+        double fullSpan = (double) gMax - (double) gMin + 1.0;
+        double clippedLo = Math.max((double) gMin, (double) lo);
+        double clippedHi = Math.min((double) gMax, (double) hi);
+        if (clippedLo > clippedHi) return true;
+        double keptSpan = clippedHi - clippedLo + 1.0;
+        return keptSpan <= fullSpan * 0.90;
+    }
+
+    public boolean shouldPushDynamicLongRange(int projCol, long lo, long hi) {
+        int tableCol = projectedCols[projCol];
+        long gMin = Long.MAX_VALUE;
+        long gMax = Long.MIN_VALUE;
+        int skipped = 0;
+        for (RowGroup rg : table.rowGroups()) {
+            com.duckdbj.storage.ZoneMap zm = rg.zoneMaps[tableCol];
+            if (zm.validCount == 0) continue;
+            if (zm.minLong < gMin) gMin = zm.minLong;
+            if (zm.maxLong > gMax) gMax = zm.maxLong;
+            if (zm.canSkipLongRange(lo, true, hi, true)) skipped++;
+        }
+        if (skipped > 0) return true;
+        if (gMin > gMax) return false;
+        double fullSpan = (double) gMax - (double) gMin + 1.0;
+        double clippedLo = Math.max((double) gMin, (double) lo);
+        double clippedHi = Math.min((double) gMax, (double) hi);
+        if (clippedLo > clippedHi) return true;
+        double keptSpan = clippedHi - clippedLo + 1.0;
+        return keptSpan <= fullSpan * 0.90;
+    }
+
+    public void addDynamicFilter(BoundExpr dynamicFilter) {
+        List<BoundExpr> merged = new java.util.ArrayList<>(this.filters.size() + 1);
+        merged.addAll(this.filters);
+        merged.add(dynamicFilter);
+        rebuildFilters(merged);
+    }
+
+    private void rebuildFilters(List<BoundExpr> rawFilters) {
+        this.filters = optimizeFilters(rawFilters);
         java.util.BitSet bs = new java.util.BitSet();
         for (BoundExpr f : this.filters) f.collectColumns(bs);
         this.filterColIndices = new int[bs.cardinality()];
@@ -137,8 +196,29 @@ public final class TableScanSource implements PhysicalSource {
             BoundExpr a = out.get(i);
             if (!(a instanceof BoundExpr.Binary ba) || !(ba.left() instanceof BoundExpr.ColRef ca)
                     || !(ba.right() instanceof BoundExpr.Const cva) || cva.isNull()) continue;
-            if (ca.type() != DataType.INTEGER && ca.type() != DataType.DATE) continue;
+            if (ca.type() != DataType.INTEGER && ca.type() != DataType.DATE && ca.type() != DataType.BIGINT) continue;
             if (!ba.op().equals(">=") && !ba.op().equals(">")) continue;
+            if (ca.type() == DataType.BIGINT) {
+                long loVal = cva.asLong();
+                if (ba.op().equals(">") && loVal == Long.MAX_VALUE) continue;
+                long lo = ba.op().equals(">=") ? loVal : loVal + 1L;
+                for (int j = 0; j < out.size(); j++) {
+                    if (i == j) continue;
+                    BoundExpr b = out.get(j);
+                    if (!(b instanceof BoundExpr.Binary bb) || !(bb.left() instanceof BoundExpr.ColRef cb)
+                            || !(bb.right() instanceof BoundExpr.Const cvb) || cvb.isNull()) continue;
+                    if (cb.index() != ca.index()) continue;
+                    if (!bb.op().equals("<=") && !bb.op().equals("<")) continue;
+                    long hiVal = cvb.asLong();
+                    if (bb.op().equals("<") && hiVal == Long.MIN_VALUE) continue;
+                    long hi = bb.op().equals("<=") ? hiVal : hiVal - 1L;
+                    out.set(i, new BoundExpr.Between(ca, BoundExpr.Const.ofLong(lo), BoundExpr.Const.ofLong(hi), false));
+                    out.remove(j);
+                    if (j < i) i--;
+                    break;
+                }
+                continue;
+            }
             int lo = ba.op().equals(">=") ? cva.asInt() : cva.asInt() + 1;
             for (int j = 0; j < out.size(); j++) {
                 if (i == j) continue;
@@ -243,12 +323,15 @@ public final class TableScanSource implements PhysicalSource {
             }
         }
 
-        // Pre-resolve dictionary codes for string equality filters on this RowGroup!
+        // Pre-resolve dictionary codes for string equality and LIKE filters on this RowGroup!
         int[] resolvedDictCodes = null;
+        boolean[][] resolvedLikeDict = null;
+        boolean[] filterAllMatched = null;
         if (!allFiltersGuaranteed && !filters.isEmpty()) {
-            resolvedDictCodes = new int[filters.size()];
+            int fCount = filters.size();
+            resolvedDictCodes = new int[fCount];
             java.util.Arrays.fill(resolvedDictCodes, -2);
-            for (int fi = 0; fi < filters.size(); fi++) {
+            for (int fi = 0; fi < fCount; fi++) {
                 BoundExpr f = filters.get(fi);
                 if (f instanceof BoundExpr.Binary b && (b.op().equals("=") || b.op().equals("<>"))
                         && b.left() instanceof BoundExpr.ColRef cr && b.right() instanceof BoundExpr.Const c
@@ -259,7 +342,52 @@ public final class TableScanSource implements PhysicalSource {
                         if (code == -1 && b.op().equals("=")) {
                             return; // Value doesn't exist in this RowGroup! (payload columns never decoded!)
                         }
+                        if (code == -1 && b.op().equals("<>") && seg.nullBits == null) {
+                            if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
+                            filterAllMatched[fi] = true;
+                        }
                         resolvedDictCodes[fi] = code;
+                    }
+                } else if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
+                    ColumnSegment seg = segs[cr.index()];
+                    if (seg.isDictionaryEncoded) {
+                        byte[][] dict = seg.dictBytes;
+                        int ds = dict.length;
+                        boolean[] match = new boolean[ds];
+                        int matchCnt = 0;
+                        for (int d = 0; d < ds; d++) {
+                            if (ExprEvaluator.evalLikeBytes(dict[d], lk)) {
+                                match[d] = true;
+                                matchCnt++;
+                            }
+                        }
+                        if (matchCnt == 0) {
+                            return; // Zero dictionary entries match LIKE in this RowGroup!
+                        }
+                        if (matchCnt == ds && seg.nullBits == null) {
+                            if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
+                            filterAllMatched[fi] = true;
+                        } else {
+                            if (resolvedLikeDict == null) resolvedLikeDict = new boolean[fCount][];
+                            resolvedLikeDict[fi] = match;
+                        }
+                    }
+                }
+            }
+            if (filterAllMatched != null) {
+                boolean allOk = true;
+                for (int fi = 0; fi < fCount; fi++) {
+                    if (!filterAllMatched[fi] && checkRowGroupZoneMap(filters.get(fi), rg) != 1) {
+                        allOk = false;
+                        break;
+                    }
+                }
+                if (allOk) {
+                    allFiltersGuaranteed = true;
+                    for (int c = 0; c < projectedCols.length; c++) {
+                        if (segs[c] == null) {
+                            segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
+                        }
                     }
                 }
             }
@@ -287,27 +415,137 @@ public final class TableScanSource implements PhysicalSource {
 
                 int remaining = len;
                 for (int fi = 0; fi < filters.size(); fi++) {
+                    if (filterAllMatched != null && filterAllMatched[fi]) {
+                        continue;
+                    }
                     BoundExpr f = filters.get(fi);
                     int dictCode = resolvedDictCodes[fi];
-                    if (dictCode >= -1 && chunk.sel == null && f instanceof BoundExpr.Binary b
+                    if (dictCode >= -1 && f instanceof BoundExpr.Binary b
                             && b.left() instanceof BoundExpr.ColRef cr) {
                         ColumnSegment seg = segs[cr.index()];
+                        int cmpOp = b.op().equals("=") ? 0 : 1;
+                        com.duckdbj.vector.StringColumnVector sv =
+                                (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
+                        int[] codes = sv.dictCodes;
                         if (seg.nullBits == null) {
-                            int cmpOp = b.op().equals("=") ? 0 : 1;
                             if (dictCode == -1 && cmpOp == 1) {
                                 continue;
                             }
-                            int out = SimdKernels.filterIntCmp(
-                                    ((com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()]).dictCodes,
-                                    len, dictCode, cmpOp, sel.indices, simd);
+                            int out;
+                            if (chunk.sel == null) {
+                                out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, sel.indices, simd);
+                                remaining = out;
+                                if (remaining == 0) break;
+                                if (out < len) {
+                                    sel.size = out;
+                                    chunk.sel = sel;
+                                }
+                            } else {
+                                int[] inIdx = chunk.sel.indices;
+                                int cnt = chunk.sel.size;
+                                int[] outIdx = sel.indices;
+                                out = 0;
+                                if (cmpOp == 0) {
+                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
+                                } else {
+                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
+                                }
+                                remaining = out;
+                                if (remaining == 0) break;
+                                sel.size = out;
+                                chunk.sel = sel;
+                            }
+                            continue;
+                        } else {
+                            // Nullable dictionary column: NULL never satisfies '=' or '<>'
+                            int[] outIdx = sel.indices;
+                            int out = 0;
+                            if (chunk.sel == null) {
+                                if (sv.validity.allValid) {
+                                    if (dictCode == -1 && cmpOp == 1) continue;
+                                    out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, outIdx, simd);
+                                } else if (dictCode == -1 && cmpOp == 1) {
+                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i)) outIdx[out++] = i; }
+                                } else if (cmpOp == 0) {
+                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] == dictCode) outIdx[out++] = i; }
+                                } else {
+                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] != dictCode) outIdx[out++] = i; }
+                                }
+                                remaining = out;
+                                if (remaining == 0) break;
+                                if (out < len) {
+                                    sel.size = out;
+                                    chunk.sel = sel;
+                                }
+                            } else {
+                                int[] inIdx = chunk.sel.indices;
+                                int cnt = chunk.sel.size;
+                                if (sv.validity.allValid) {
+                                    if (dictCode == -1 && cmpOp == 1) continue;
+                                    if (cmpOp == 0) {
+                                        for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
+                                    } else {
+                                        for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
+                                    }
+                                } else if (dictCode == -1 && cmpOp == 1) {
+                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r)) outIdx[out++] = r; }
+                                } else if (cmpOp == 0) {
+                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] == dictCode) outIdx[out++] = r; }
+                                } else {
+                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] != dictCode) outIdx[out++] = r; }
+                                }
+                                remaining = out;
+                                if (remaining == 0) break;
+                                sel.size = out;
+                                chunk.sel = sel;
+                            }
+                            continue;
+                        }
+                    }
+                    if (resolvedLikeDict != null && resolvedLikeDict[fi] != null
+                            && f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
+                        boolean[] match = resolvedLikeDict[fi];
+                        com.duckdbj.vector.StringColumnVector sv =
+                                (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
+                        int[] codes = sv.dictCodes;
+                        int[] outIdx = sel.indices;
+                        int out = 0;
+                        if (chunk.sel == null) {
+                            if (sv.validity.allValid) {
+                                for (int i = 0; i < len; i++) {
+                                    if (match[codes[i]]) outIdx[out++] = i;
+                                }
+                            } else {
+                                for (int i = 0; i < len; i++) {
+                                    if (sv.validity.isValid(i) && match[codes[i]]) outIdx[out++] = i;
+                                }
+                            }
                             remaining = out;
                             if (remaining == 0) break;
                             if (out < len) {
                                 sel.size = out;
                                 chunk.sel = sel;
                             }
-                            continue;
+                        } else {
+                            int[] inIdx = chunk.sel.indices;
+                            int cnt = chunk.sel.size;
+                            if (sv.validity.allValid) {
+                                for (int i = 0; i < cnt; i++) {
+                                    int r = inIdx[i];
+                                    if (match[codes[r]]) outIdx[out++] = r;
+                                }
+                            } else {
+                                for (int i = 0; i < cnt; i++) {
+                                    int r = inIdx[i];
+                                    if (sv.validity.isValid(r) && match[codes[r]]) outIdx[out++] = r;
+                                }
+                            }
+                            remaining = out;
+                            if (remaining == 0) break;
+                            sel.size = out;
+                            chunk.sel = sel;
                         }
+                        continue;
                     }
                     remaining = ExprEvaluator.applyFilter(f, chunk, sel, simd);
                     if (remaining == 0) break;
@@ -351,6 +589,9 @@ public final class TableScanSource implements PhysicalSource {
             if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
                 if (zm.canSkipIntRange(lo.asInt(), true, hi.asInt(), true)) return -1;
                 if (zm.allMatchIntRange(lo.asInt(), true, hi.asInt(), true)) return 1;
+            } else if (cr.type() == DataType.BIGINT) {
+                if (zm.canSkipLongRange(lo.asLong(), true, hi.asLong(), true)) return -1;
+                if (zm.allMatchLongRange(lo.asLong(), true, hi.asLong(), true)) return 1;
             } else if (cr.type() == DataType.DOUBLE) {
                 if (zm.canSkipDoubleRange(lo.asDouble(), true, hi.asDouble(), true)) return -1;
                 if (zm.allMatchDoubleRange(lo.asDouble(), true, hi.asDouble(), true)) return 1;
@@ -372,6 +613,9 @@ public final class TableScanSource implements PhysicalSource {
                 if (cr.type() == DataType.INTEGER || cr.type() == DataType.DATE) {
                     if (zm.canSkipIntCmp(c.asInt(), cmp)) return -1;
                     if (zm.allMatchIntCmp(c.asInt(), cmp)) return 1;
+                } else if (cr.type() == DataType.BIGINT) {
+                    if (zm.canSkipLongCmp(c.asLong(), cmp)) return -1;
+                    if (zm.allMatchLongCmp(c.asLong(), cmp)) return 1;
                 } else if (cr.type() == DataType.DOUBLE) {
                     if (zm.canSkipDoubleCmp(c.asDouble(), cmp)) return -1;
                     if (zm.allMatchDoubleCmp(c.asDouble(), cmp)) return 1;

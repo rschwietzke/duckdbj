@@ -112,4 +112,45 @@ public final class ZoneMap {
         boolean okHigh = highIncl ? maxDouble <= high : maxDouble < high;
         return okLow && okHigh;
     }
+
+    public boolean canSkipLongCmp(long val, int cmpOp) {
+        if (validCount == 0) return true;
+        return switch (cmpOp) {
+            case 0 -> val < minLong || val > maxLong;
+            case 1 -> minLong == maxLong && minLong == val && !hasNulls;
+            case 2 -> minLong >= val;
+            case 3 -> minLong > val;
+            case 4 -> maxLong <= val;
+            case 5 -> maxLong < val;
+            default -> false;
+        };
+    }
+
+    public boolean allMatchLongCmp(long val, int cmpOp) {
+        if (hasNulls || validCount == 0) return false;
+        return switch (cmpOp) {
+            case 0 -> minLong == maxLong && minLong == val;
+            case 1 -> val < minLong || val > maxLong;
+            case 2 -> maxLong < val;
+            case 3 -> maxLong <= val;
+            case 4 -> minLong > val;
+            case 5 -> minLong >= val;
+            default -> false;
+        };
+    }
+
+    public boolean canSkipLongRange(long low, boolean lowIncl, long high, boolean highIncl) {
+        if (validCount == 0) return true;
+        boolean skipLow = lowIncl ? maxLong < low : maxLong <= low;
+        boolean skipHigh = highIncl ? minLong > high : minLong >= high;
+        return skipLow || skipHigh;
+    }
+
+    public boolean allMatchLongRange(long low, boolean lowIncl, long high, boolean highIncl) {
+        if (hasNulls || validCount == 0) return false;
+        boolean okLow = lowIncl ? minLong >= low : minLong > low;
+        boolean okHigh = highIncl ? maxLong <= high : maxLong < high;
+        return okLow && okHigh;
+    }
 }
+

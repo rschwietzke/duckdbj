@@ -90,8 +90,11 @@ public final class ColumnCodec {
             return new EncodedBlock(TAG_CONSTANT, new byte[0]);
         }
         if (!hasNulls && zm.validCount == n) {
-            // Try bit-exact decimal scaling: scale = 1 (integers stored as double), then scale = 100 (prices/rates)
+            // Try bit-exact decimal scaling: scale = 1 (integers), 10 (1-decimal e.g. 1BRC temps), 100 (prices/rates)
             EncodedBlock decimal = tryEncodeDoubleDecimal(seg.doubleData, n, 1);
+            if (decimal == null) {
+                decimal = tryEncodeDoubleDecimal(seg.doubleData, n, 10);
+            }
             if (decimal == null) {
                 decimal = tryEncodeDoubleDecimal(seg.doubleData, n, 100);
             }

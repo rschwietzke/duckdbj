@@ -22,15 +22,37 @@ public final class ProjectOperator implements PhysicalOperator {
     @Override
     public LocalState createLocalState(ExecutionContext ctx) {
         DataChunk out = DataChunk.allocate(outTypes, VectorConstants.STANDARD_VECTOR_SIZE);
+        com.duckdbj.vector.ColumnVector[] owned = out.vectors.clone();
+        int eCount = exprs.size();
+        int[] directColRef = new int[eCount];
+        for (int i = 0; i < eCount; i++) {
+            BoundExpr e = exprs.get(i);
+            directColRef[i] = (e instanceof BoundExpr.ColRef cr) ? cr.index()
+                    : (e instanceof BoundExpr.AggRef ar ? ar.aggIndex() : -1);
+        }
         boolean simd = ctx.isSimdEnabled();
         return (input, next) -> {
             int n = input.size();
             if (n == 0) return;
-            out.reset();
             out.count = n;
             out.sel = null;
-            for (int i = 0; i < exprs.size(); i++) {
-                ExprEvaluator.evalExpression(exprs.get(i), input, out.vectors[i], simd);
+            if (input.sel == null) {
+                for (int i = 0; i < eCount; i++) {
+                    int ref = directColRef[i];
+                    if (ref >= 0) {
+                        out.vectors[i] = input.vectors[ref];
+                    } else {
+                        com.duckdbj.vector.ColumnVector v = owned[i];
+                        out.vectors[i] = v;
+                        ExprEvaluator.evalExpression(exprs.get(i), input, v, simd);
+                    }
+                }
+            } else {
+                for (int i = 0; i < eCount; i++) {
+                    com.duckdbj.vector.ColumnVector v = owned[i];
+                    out.vectors[i] = v;
+                    ExprEvaluator.evalExpression(exprs.get(i), input, v, simd);
+                }
             }
             next.accept(out);
         };
