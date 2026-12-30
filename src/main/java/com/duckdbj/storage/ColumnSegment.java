@@ -171,7 +171,7 @@ public final class ColumnSegment {
     }
 
     public long estimatedBytes() {
-        long b = 96L + (nullBits != null ? 16L + (long) nullBits.length * 8L : 0L);
+        long b = 144L + (nullBits != null ? 16L + (long) nullBits.length * 8L : 0L);
         return b + switch (type) {
             case INTEGER, DATE -> 16L + (long) rowCount * 4L;
             case BIGINT -> 16L + (long) rowCount * 8L;
@@ -179,12 +179,12 @@ public final class ColumnSegment {
             case BOOLEAN -> 16L + rowCount;
             case VARCHAR -> {
                 if (isDictionaryEncoded) {
-                    long dBytes = 16L + (long) rowCount * 4L + 16L;
+                    long dBytes = 16L + (long) rowCount * 4L + 16L + (long) dictBytes.length * 4L;
                     for (byte[] entry : dictBytes) dBytes += 24L + entry.length;
+                    if (dictLookup != null) dBytes += (long) dictBytes.length * 64L;
                     yield dBytes;
                 } else {
-                    int byteLen = rowCount == 0 ? 0
-                            : (stringOffsets[rowCount - 1] + stringLengths[rowCount - 1]);
+                    int byteLen = stringBytes != null ? stringBytes.length : 0;
                     yield 48L + byteLen + (long) rowCount * 8L;
                 }
             }

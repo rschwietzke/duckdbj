@@ -19,6 +19,8 @@ import java.util.Arrays;
  * pipeline results (HashJoin build payloads, Sort buffers, QueryResults) with zero boxing.
  */
 public final class ColumnarBuffer {
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
     public final DataType[] types;
     public final int[][] intCols;
     public final long[][] longCols;
@@ -33,6 +35,10 @@ public final class ColumnarBuffer {
     private int capacity;
 
     public ColumnarBuffer(DataType[] types, int initialCapacity) {
+        this(types, initialCapacity, true);
+    }
+
+    public ColumnarBuffer(DataType[] types, int initialCapacity, boolean allocStringBytes) {
         this.types = types;
         int n = types.length;
         this.capacity = Math.max(16, initialCapacity);
@@ -54,14 +60,34 @@ public final class ColumnarBuffer {
                 case VARCHAR -> {
                     strOffsets[i] = new int[capacity];
                     strLengths[i] = new int[capacity];
-                    strBytes[i] = new byte[Math.max(64, capacity * 12)];
+                    strBytes[i] = allocStringBytes ? new byte[Math.max(64, capacity * 12)] : EMPTY_BYTES;
                 }
             }
         }
     }
 
+    private ColumnarBuffer(DataType[] types, int capacity, Void shellMarker) {
+        this.types = types;
+        int n = types.length;
+        this.capacity = capacity;
+        this.intCols = new int[n][];
+        this.longCols = new long[n][];
+        this.doubleCols = new double[n][];
+        this.boolCols = new byte[n][];
+        this.strBytes = new byte[n][];
+        this.strOffsets = new int[n][];
+        this.strLengths = new int[n][];
+        this.strBytesUsed = new int[n];
+        this.nullBits = new long[n][];
+    }
+
+    /** Allocates only the outer column-array shells so callers can populate columns one by one. */
+    static ColumnarBuffer emptyShell(DataType[] types, int capacity) {
+        return new ColumnarBuffer(types, Math.max(16, capacity), (Void) null);
+    }
+
     public ColumnarBuffer(DataType[] types) {
-        this(types, 1024);
+        this(types, 1024, true);
     }
 
     public void ensureCapacity(int needed) {
@@ -203,7 +229,8 @@ public final class ColumnarBuffer {
         int pos = strBytesUsed[col];
         byte[] buf = strBytes[col];
         if (pos + len > buf.length) {
-            buf = Arrays.copyOf(buf, Math.max(pos + len, buf.length * 2));
+            int nextCap = buf.length == 0 ? 1024 : buf.length * 2;
+            buf = Arrays.copyOf(buf, Math.max(pos + len, nextCap));
             strBytes[col] = buf;
         }
         System.arraycopy(src, off, buf, pos, len);
@@ -227,7 +254,8 @@ public final class ColumnarBuffer {
                     int ob = other.strBytesUsed[c];
                     int pos = strBytesUsed[c];
                     if (pos + ob > strBytes[c].length) {
-                        strBytes[c] = Arrays.copyOf(strBytes[c], Math.max(pos + ob, strBytes[c].length * 2));
+                        int nextCap = strBytes[c].length == 0 ? 1024 : strBytes[c].length * 2;
+                        strBytes[c] = Arrays.copyOf(strBytes[c], Math.max(pos + ob, nextCap));
                     }
                     System.arraycopy(other.strBytes[c], 0, strBytes[c], pos, ob);
                     for (int i = 0; i < n; i++) {
@@ -359,7 +387,8 @@ public final class ColumnarBuffer {
                         }
                         byte[] dst = strBytes[c];
                         if (pos + addBytes > dst.length) {
-                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, dst.length * 2));
+                            int nextCap = dst.length == 0 ? 1024 : dst.length * 2;
+                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, nextCap));
                             strBytes[c] = dst;
                         }
                         if (allValid) {
@@ -403,7 +432,8 @@ public final class ColumnarBuffer {
                         }
                         byte[] dst = strBytes[c];
                         if (pos + addBytes > dst.length) {
-                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, dst.length * 2));
+                            int nextCap = dst.length == 0 ? 1024 : dst.length * 2;
+                            dst = Arrays.copyOf(dst, Math.max(pos + addBytes, nextCap));
                             strBytes[c] = dst;
                         }
                         if (allValid) {

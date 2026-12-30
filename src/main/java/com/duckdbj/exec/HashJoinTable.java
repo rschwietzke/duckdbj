@@ -205,6 +205,13 @@ public final class HashJoinTable {
         }
     }
 
+    private boolean isBuildKeyCol(int col) {
+        for (int kc : buildKeyCols) {
+            if (kc == col) return true;
+        }
+        return false;
+    }
+
     private void buildPayloadDictionaries() {
         int n = payload.rowCount;
         int cols = buildTypes.length;
@@ -215,6 +222,9 @@ public final class HashJoinTable {
         final int maxDict = 8192;
         final int tableSize = 16384;
         final int tableMask = tableSize - 1;
+        int[] slots = null;
+        int[] repRow = null;
+        long[] repHash = null;
 
         for (int c = 0; c < cols; c++) {
             if (buildTypes[c] != DataType.VARCHAR) continue;
@@ -223,10 +233,12 @@ public final class HashJoinTable {
             int[] sl = payload.strLengths[c];
             boolean hasNulls = payload.nullBits[c] != null;
 
-            int[] slots = new int[tableSize];
+            if (slots == null) {
+                slots = new int[tableSize];
+                repRow = new int[maxDict];
+                repHash = new long[maxDict];
+            }
             Arrays.fill(slots, -1);
-            int[] repRow = new int[maxDict];
-            long[] repHash = new long[maxDict];
             int[] codes = new int[n];
             int dictSize = 0;
             boolean aborted = false;
@@ -272,6 +284,12 @@ public final class HashJoinTable {
                 }
                 this.buildDictValues[c] = dict;
                 this.buildDictCodes[c] = codes;
+                // Release duplicate flat string storage for non-key columns now served via buildDictValues/Codes
+                if (!isBuildKeyCol(c)) {
+                    payload.strBytes[c] = null;
+                    payload.strOffsets[c] = null;
+                    payload.strLengths[c] = null;
+                }
             }
         }
     }

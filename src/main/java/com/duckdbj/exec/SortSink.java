@@ -22,6 +22,63 @@ public final class SortSink {
         return k.ascending() ? c : -c;
     }
 
+    static int compareAllKeys(ColumnarBuffer input, BoundExpr.SortKey[] keys, int a, int b) {
+        for (BoundExpr.SortKey k : keys) {
+            int c = compareKey(input, k, a, b);
+            if (c != 0) return c;
+        }
+        return 0;
+    }
+
+    /** Stable primitive O(n log n) merge sort on row indices with zero Integer boxing. */
+    static void sortIndices(int[] order, int len, ColumnarBuffer input, List<BoundExpr.SortKey> keyList) {
+        if (len <= 1) return;
+        BoundExpr.SortKey[] keys = keyList.toArray(new BoundExpr.SortKey[0]);
+        if (len <= 32) {
+            insertionSort(order, 0, len, input, keys);
+            return;
+        }
+        int[] aux = new int[len];
+        mergeSort(order, aux, 0, len, input, keys);
+    }
+
+    private static void insertionSort(int[] a, int lo, int hi, ColumnarBuffer input, BoundExpr.SortKey[] keys) {
+        for (int i = lo + 1; i < hi; i++) {
+            int v = a[i];
+            int j = i - 1;
+            while (j >= lo && compareAllKeys(input, keys, a[j], v) > 0) {
+                a[j + 1] = a[j];
+                j--;
+            }
+            a[j + 1] = v;
+        }
+    }
+
+    private static void mergeSort(int[] a, int[] aux, int lo, int hi, ColumnarBuffer input, BoundExpr.SortKey[] keys) {
+        if (hi - lo <= 32) {
+            insertionSort(a, lo, hi, input, keys);
+            return;
+        }
+        int mid = (lo + hi) >>> 1;
+        mergeSort(a, aux, lo, mid, input, keys);
+        mergeSort(a, aux, mid, hi, input, keys);
+        if (compareAllKeys(input, keys, a[mid - 1], a[mid]) <= 0) {
+            return;
+        }
+        System.arraycopy(a, lo, aux, lo, mid - lo);
+        int i = lo, j = mid, k = lo;
+        while (i < mid && j < hi) {
+            if (compareAllKeys(input, keys, aux[i], a[j]) <= 0) {
+                a[k++] = aux[i++];
+            } else {
+                a[k++] = a[j++];
+            }
+        }
+        if (i < mid) {
+            System.arraycopy(aux, i, a, k, mid - i);
+        }
+    }
+
     public static ColumnarBuffer sort(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit) {
         return sort(input, keys, limit, 0);
     }
@@ -31,15 +88,9 @@ public final class SortSink {
         if (n == 0 || limit == 0 || offset >= n) {
             return new ColumnarBuffer(input.types, 0);
         }
-        Integer[] order = new Integer[n];
+        int[] order = new int[n];
         for (int i = 0; i < n; i++) order[i] = i;
-        Arrays.sort(order, (a, b) -> {
-            for (BoundExpr.SortKey k : keys) {
-                int c = compareKey(input, k, a, b);
-                if (c != 0) return c;
-            }
-            return 0;
-        });
+        sortIndices(order, n, input, keys);
         int start = Math.max(0, offset);
         int avail = n - start;
         int outN = (limit >= 0 && limit < avail) ? limit : avail;

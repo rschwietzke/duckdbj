@@ -113,16 +113,23 @@ public final class RowGroup {
                 meta.type(), rowCount, meta.zoneMap(), meta.encodingTag(), raw, len, scratch, simd);
     }
 
+    private static final int MAX_RETAINED_IO_SCRATCH = 4 * 1024 * 1024;
+
     private byte[] readBlockScratch(long pos, int len) {
         if (len == 0) {
             return new byte[0];
         }
-        byte[] buf = IO_SCRATCH.get();
         int needed = len + SIMD_GUARD_BYTES;
-        if (buf == null || buf.length < needed) {
-            int cap = Math.max(needed, buf == null ? 65536 : buf.length * 2);
-            buf = new byte[cap];
-            IO_SCRATCH.set(buf);
+        byte[] buf;
+        if (needed > MAX_RETAINED_IO_SCRATCH) {
+            buf = new byte[needed];
+        } else {
+            buf = IO_SCRATCH.get();
+            if (buf == null || buf.length < needed) {
+                int cap = Math.min(MAX_RETAINED_IO_SCRATCH, Math.max(needed, buf == null ? 65536 : buf.length * 2));
+                buf = new byte[cap];
+                IO_SCRATCH.set(buf);
+            }
         }
         ByteBuffer bb = ByteBuffer.wrap(buf, 0, len);
         long p = pos;

@@ -40,16 +40,14 @@ public final class TopNSink {
             }
         }
 
-        Integer[] sorted = new Integer[size];
-        for (int i = 0; i < size; i++) sorted[i] = heap[i];
-        java.util.Arrays.sort(sorted, (a, b) -> compare(input, keys, a, b));
+        SortSink.sortIndices(heap, size, input, keys);
 
         int outN = Math.min(limit, Math.max(0, size - start));
         DataType[] types = input.types;
         ColumnarBuffer out = new ColumnarBuffer(types, Math.max(1, outN));
         out.rowCount = outN;
         for (int i = 0; i < outN; i++) {
-            int src = sorted[start + i];
+            int src = heap[start + i];
             for (int c = 0; c < types.length; c++) {
                 if (!input.isValid(c, src)) {
                     out.setNull(c, i);

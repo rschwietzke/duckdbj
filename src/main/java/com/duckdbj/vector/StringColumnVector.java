@@ -10,6 +10,8 @@ import java.util.Arrays;
  *  - Flat byte arena mode (bytes[], offsets[], lengths[])
  */
 public final class StringColumnVector extends ColumnVector {
+    private static final byte[] EMPTY_BYTES = new byte[0];
+
     public byte[] bytes;
     public int[] offsets;
     public int[] lengths;
@@ -25,7 +27,7 @@ public final class StringColumnVector extends ColumnVector {
         super(DataType.VARCHAR, capacity);
         this.offsets = new int[capacity];
         this.lengths = new int[capacity];
-        this.bytes = new byte[Math.max(64, capacity * 16)];
+        this.bytes = EMPTY_BYTES;
         this.bytesUsed = 0;
         this.isDictionaryEncoded = false;
     }
@@ -54,7 +56,8 @@ public final class StringColumnVector extends ColumnVector {
 
     public void ensureByteCapacity(int needed) {
         if (bytes.length < needed) {
-            bytes = Arrays.copyOf(bytes, Math.max(needed, bytes.length * 2));
+            int nextCap = bytes.length == 0 ? Math.max(64, capacity * 16) : bytes.length * 2;
+            bytes = Arrays.copyOf(bytes, Math.max(needed, nextCap));
         }
     }
 

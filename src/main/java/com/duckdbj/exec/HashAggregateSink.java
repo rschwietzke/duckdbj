@@ -76,8 +76,8 @@ public final class HashAggregateSink implements PhysicalSink {
 
     private boolean useAdaptiveRadix;
     private final List<AdaptiveRadixState> adaptiveWorkers = new ArrayList<>();
-    private final Object[] partLocks;
-    private final AggTable[] sharedParts;
+    private Object[] partLocks;
+    private volatile AggTable[] sharedParts;
     private AggTable globalTable;
     private List<AggTable> finalParts = List.of();
     private ExecutionContext lastCtx;
@@ -133,13 +133,17 @@ public final class HashAggregateSink implements PhysicalSink {
                 && inputTypes[aggArgCols[0]] == DataType.DOUBLE);
         this.isSingleCountStar = (aCount == 1 && aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.COUNT_STAR);
         this.isNoAggs = (aCount == 0);
-        if (!isScalar) {
-            this.partLocks = new Object[RADIX_PARTS];
-            for (int i = 0; i < RADIX_PARTS; i++) this.partLocks[i] = new Object();
-            this.sharedParts = new AggTable[RADIX_PARTS];
-        } else {
-            this.partLocks = null;
-            this.sharedParts = null;
+    }
+
+    private void ensureRadixParts() {
+        if (sharedParts != null) return;
+        synchronized (this) {
+            if (sharedParts == null) {
+                Object[] locks = new Object[RADIX_PARTS];
+                for (int i = 0; i < RADIX_PARTS; i++) locks[i] = new Object();
+                this.partLocks = locks;
+                this.sharedParts = new AggTable[RADIX_PARTS];
+            }
         }
     }
 
@@ -153,7 +157,7 @@ public final class HashAggregateSink implements PhysicalSink {
             this.useAdaptiveRadix = true;
             return new AdaptiveRadixState(ctx.isSimdEnabled());
         }
-        int initCap = isScalar ? 1 : (isOneInt || isOneLong ? 16384 : (isTwoInt || isThreeInt || isIntLong ? 2048 : 256));
+        int initCap = isScalar ? 1 : (isOneInt || isOneLong ? 2048 : (isTwoInt || isThreeInt || isIntLong ? 1024 : 256));
         AggTable table = new AggTable(initCap, ctx.isSimdEnabled());
         if (isScalar) {
             table.ensureGroupCount(1);
@@ -246,6 +250,7 @@ public final class HashAggregateSink implements PhysicalSink {
             preNexts[w] = nxt;
         }
 
+        ensureRadixParts();
         AggTable[] mergedParts = sharedParts;
         int workers = Math.min(ctx.threads(), RADIX_PARTS);
         java.util.concurrent.atomic.AtomicInteger nextPart = new java.util.concurrent.atomic.AtomicInteger(0);
@@ -347,6 +352,9 @@ public final class HashAggregateSink implements PhysicalSink {
         }
         if (numParts == 1) {
             outputBuffer = finalParts.get(0).materialize();
+            this.finalParts = List.of();
+            this.sharedParts = null;
+            this.globalTable = null;
             return outputBuffer;
         }
         int[] offsets = new int[numParts + 1];
@@ -354,7 +362,7 @@ public final class HashAggregateSink implements PhysicalSink {
             offsets[p + 1] = offsets[p] + finalParts.get(p).groupCount;
         }
         int totalGroups = offsets[numParts];
-        ColumnarBuffer buf = new ColumnarBuffer(outputTypes, Math.max(1, totalGroups));
+        ColumnarBuffer buf = new ColumnarBuffer(outputTypes, Math.max(1, totalGroups), false);
         buf.rowCount = totalGroups;
 
         // Pre-compute byte offsets for non-null VARCHAR group key columns so strings copy in parallel!
@@ -405,6 +413,9 @@ public final class HashAggregateSink implements PhysicalSink {
                 finalParts.get(p).materializeNullsAndStringsFiltered(buf, offsets[p], parallelStrKey);
             }
         }
+        this.finalParts = List.of();
+        this.sharedParts = null;
+        this.globalTable = null;
         outputBuffer = buf;
         return outputBuffer;
     }
@@ -476,6 +487,7 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         private void enablePartitioning() {
+            ensureRadixParts();
             this.partitioned = true;
             this.partBuffers = new ColumnarBuffer[RADIX_PARTS];
             this.partHashes = new long[RADIX_PARTS][];
@@ -794,7 +806,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 if (cnt == 0) continue;
                 ColumnarBuffer pb = partBuffers[p];
                 if (pb == null) {
-                    pb = new ColumnarBuffer(inputTypes, FLUSH_ROWS + 256);
+                    pb = new ColumnarBuffer(inputTypes, FLUSH_ROWS + 256, false);
                     partBuffers[p] = pb;
                 }
                 if (generalPreHashes != null && partHashLen[p] == pb.rowCount) {
@@ -818,13 +830,15 @@ public final class HashAggregateSink implements PhysicalSink {
         }
     }
 
+    private static final int[] EMPTY_INTS = new int[0];
+
     private final class AggTable implements LocalSinkState {
         final boolean simd;
         int groupCount = 0;
         int capacity;
 
-        // Reusable scratch buffer
-        int[] gidsScratch = new int[VectorConstants.STANDARD_VECTOR_SIZE];
+        // Reusable scratch buffer (allocated lazily on first sink call that needs it)
+        int[] gidsScratch = EMPTY_INTS;
 
         // Open-addressing table for keyed aggs
         int[] slots;
@@ -953,7 +967,8 @@ public final class HashAggregateSink implements PhysicalSink {
 
         void ensureGids(int n) {
             if (gidsScratch.length < n) {
-                gidsScratch = new int[Math.max(n, gidsScratch.length * 2)];
+                int nextCap = gidsScratch.length == 0 ? VectorConstants.STANDARD_VECTOR_SIZE : gidsScratch.length * 2;
+                gidsScratch = new int[Math.max(n, nextCap)];
             }
         }
 
