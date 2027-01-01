@@ -80,8 +80,14 @@ public final class Optimizer {
             case LogicalPlan.Sort s -> new LogicalPlan.Sort(pushDownAndReorderJoins(s.input()), s.keys());
             case LogicalPlan.TopN t -> new LogicalPlan.TopN(pushDownAndReorderJoins(t.input()), t.keys(), t.limit(), t.offset());
             case LogicalPlan.Limit l -> new LogicalPlan.Limit(pushDownAndReorderJoins(l.input()), l.limit(), l.offset());
-            case LogicalPlan.Aggregate a -> new LogicalPlan.Aggregate(pushDownAndReorderJoins(a.input()),
-                    a.groupKeyCols(), a.aggs(), a.outputNames(), a.outputTypes(), a.estimatedRows());
+            case LogicalPlan.Aggregate a -> {
+                LogicalPlan optChild = pushDownAndReorderJoins(a.input());
+                double childRows = Math.max(1.0, optChild.estimatedRows());
+                double estGroups = a.groupKeyCols().length == 0
+                        ? 1.0
+                        : Math.min(childRows, Math.max(10.0, childRows * 0.1));
+                yield new LogicalPlan.Aggregate(optChild, a.groupKeyCols(), a.aggs(), a.outputNames(), a.outputTypes(), estGroups);
+            }
             case LogicalPlan.Project p -> {
                 LogicalPlan optChild = pushDownAndReorderJoins(p.input());
                 yield new LogicalPlan.Project(optChild, p.exprs(), p.outputNames(), p.outputTypes(), optChild.estimatedRows());
@@ -207,6 +213,9 @@ public final class Optimizer {
                 }
             }
         }
+
+        // Derive sound single-input implied filters from cross-table OR predicates (e.g., TPC-H Q7)
+        deriveImpliedSingleInputOrFilters(crossPreds, inputs, colToInput, totalCols);
 
         // Push local filters into each JoinInput and update estimated row counts
         for (JoinInput ji : inputs) {
@@ -790,9 +799,182 @@ public final class Optimizer {
         if (expr instanceof BoundExpr.Binary b && b.op().equals("AND")) {
             splitConjuncts(b.left(), out);
             splitConjuncts(b.right(), out);
+            return;
+        }
+        if (expr instanceof BoundExpr.Binary b && b.op().equals("OR")) {
+            List<BoundExpr> branches = new ArrayList<>();
+            splitDisjuncts(b, branches);
+            if (branches.size() >= 2) {
+                List<List<BoundExpr>> branchConj = new ArrayList<>(branches.size());
+                List<Set<String>> branchKeys = new ArrayList<>(branches.size());
+                for (BoundExpr br : branches) {
+                    List<BoundExpr> cl = new ArrayList<>();
+                    splitConjuncts(br, cl);
+                    branchConj.add(cl);
+                    Set<String> ks = new HashSet<>();
+                    for (BoundExpr c : cl) ks.add(normPredKey(c));
+                    branchKeys.add(ks);
+                }
+                List<BoundExpr> common = new ArrayList<>();
+                Set<String> commonKeys = new HashSet<>();
+                for (BoundExpr c : branchConj.get(0)) {
+                    String k = normPredKey(c);
+                    if (commonKeys.contains(k)) continue;
+                    boolean inAll = true;
+                    for (int i = 1; i < branchKeys.size(); i++) {
+                        if (!branchKeys.get(i).contains(k)) {
+                            inAll = false;
+                            break;
+                        }
+                    }
+                    if (inAll) {
+                        common.add(c);
+                        commonKeys.add(k);
+                    }
+                }
+                if (!common.isEmpty()) {
+                    for (BoundExpr c : common) {
+                        splitConjuncts(c, out);
+                    }
+                    List<BoundExpr> remBranches = new ArrayList<>(branches.size());
+                    boolean anyEmpty = false;
+                    for (List<BoundExpr> cl : branchConj) {
+                        List<BoundExpr> rem = new ArrayList<>();
+                        for (BoundExpr c : cl) {
+                            if (!commonKeys.contains(normPredKey(c))) {
+                                rem.add(c);
+                            }
+                        }
+                        if (rem.isEmpty()) {
+                            anyEmpty = true;
+                            break;
+                        }
+                        remBranches.add(combineWithOp(rem, "AND"));
+                    }
+                    // If any branch became empty (TRUE), TRUE OR anything is TRUE in WHERE 3-valued logic
+                    if (!anyEmpty && !remBranches.isEmpty()) {
+                        out.add(combineWithOp(remBranches, "OR"));
+                    }
+                    return;
+                }
+            }
+        }
+        out.add(expr);
+    }
+
+    private static void splitDisjuncts(BoundExpr expr, List<BoundExpr> out) {
+        if (expr instanceof BoundExpr.Binary b && b.op().equals("OR")) {
+            splitDisjuncts(b.left(), out);
+            splitDisjuncts(b.right(), out);
         } else {
             out.add(expr);
         }
+    }
+
+    private static String normPredKey(BoundExpr expr) {
+        if (expr instanceof BoundExpr.Binary b && b.op().equals("=")) {
+            String lk = b.left().canonicalKey();
+            String rk = b.right().canonicalKey();
+            return lk.compareTo(rk) <= 0 ? "(" + lk + " = " + rk + ")" : "(" + rk + " = " + lk + ")";
+        }
+        return expr.canonicalKey();
+    }
+
+    private static BoundExpr combineWithOp(List<BoundExpr> items, String op) {
+        BoundExpr acc = items.get(0);
+        for (int i = 1; i < items.size(); i++) {
+            acc = new BoundExpr.Binary(op, acc, items.get(i), DataType.BOOLEAN);
+        }
+        return acc;
+    }
+
+    private static void deriveImpliedSingleInputOrFilters(
+            List<BoundExpr> crossPreds, List<JoinInput> inputs, int[] colToInput, int totalCols) {
+        BitSet bs = new BitSet();
+        for (BoundExpr pred : crossPreds) {
+            if (!(pred instanceof BoundExpr.Binary b) || !b.op().equals("OR")) continue;
+            List<BoundExpr> branches = new ArrayList<>();
+            splitDisjuncts(b, branches);
+            if (branches.size() < 2 || branches.size() > 16) continue;
+
+            List<List<BoundExpr>> branchConj = new ArrayList<>(branches.size());
+            for (BoundExpr br : branches) {
+                List<BoundExpr> cl = new ArrayList<>();
+                splitConjuncts(br, cl);
+                branchConj.add(cl);
+            }
+
+            for (int t = 0; t < inputs.size(); t++) {
+                List<BoundExpr> branchLocals = new ArrayList<>(branches.size());
+                Set<String> seen = new HashSet<>();
+                boolean allBranchesConstrained = true;
+                for (List<BoundExpr> cl : branchConj) {
+                    List<BoundExpr> tConj = new ArrayList<>();
+                    for (BoundExpr c : cl) {
+                        bs.clear();
+                        c.collectColumns(bs);
+                        if (bs.isEmpty()) continue;
+                        boolean onlyT = true;
+                        for (int col = bs.nextSetBit(0); col >= 0; col = bs.nextSetBit(col + 1)) {
+                            if (colToInput[col] != t) {
+                                onlyT = false;
+                                break;
+                            }
+                        }
+                        if (onlyT) {
+                            tConj.add(c);
+                        }
+                    }
+                    if (tConj.isEmpty()) {
+                        allBranchesConstrained = false;
+                        break;
+                    }
+                    BoundExpr localBr = combineWithOp(tConj, "AND");
+                    if (seen.add(normPredKey(localBr))) {
+                        branchLocals.add(localBr);
+                    }
+                }
+                if (!allBranchesConstrained || branchLocals.isEmpty()) continue;
+
+                // Collapse (col = c1) OR (col = c2) ... into InList(col, [c1, c2, ...])
+                BoundExpr implied = tryCollapseOrEqToInList(branchLocals);
+                if (implied == null) {
+                    implied = combineWithOp(branchLocals, "OR");
+                }
+                JoinInput ji = inputs.get(t);
+                int[] remap = new int[totalCols];
+                Arrays.fill(remap, -1);
+                for (int c = 0; c < ji.colCount; c++) remap[ji.baseCol + c] = c;
+                ji.localFilters.add(implied.remap(remap));
+            }
+        }
+    }
+
+    private static BoundExpr tryCollapseOrEqToInList(List<BoundExpr> branchLocals) {
+        if (branchLocals.size() < 2) return null;
+        int colIdx = -1;
+        BoundExpr.ColRef ref = null;
+        List<BoundExpr> consts = new ArrayList<>(branchLocals.size());
+        for (BoundExpr br : branchLocals) {
+            if (!(br instanceof BoundExpr.Binary b) || !b.op().equals("=")) return null;
+            BoundExpr.ColRef cr = null;
+            BoundExpr.Const cv = null;
+            if (b.left() instanceof BoundExpr.ColRef lcr && b.right() instanceof BoundExpr.Const rc && !rc.isNull()) {
+                cr = lcr; cv = rc;
+            } else if (b.right() instanceof BoundExpr.ColRef rcr && b.left() instanceof BoundExpr.Const lc && !lc.isNull()) {
+                cr = rcr; cv = lc;
+            } else {
+                return null;
+            }
+            if (colIdx == -1) {
+                colIdx = cr.index();
+                ref = cr;
+            } else if (colIdx != cr.index()) {
+                return null;
+            }
+            consts.add(cv);
+        }
+        return new BoundExpr.InList(ref, consts, false);
     }
 
     private static BoundExpr foldConstants(BoundExpr expr) {

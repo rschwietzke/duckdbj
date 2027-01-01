@@ -12,10 +12,14 @@ public final class TopNSink {
     private TopNSink() {}
 
     public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit) {
-        return topN(input, keys, limit, 0);
+        return topN(input, keys, limit, 0, null);
     }
 
     public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit, int offset) {
+        return topN(input, keys, limit, offset, null);
+    }
+
+    public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit, int offset, ExecutionContext ctx) {
         int n = input.rowCount;
         int start = Math.max(0, offset);
         if (limit <= 0 || n == 0 || start >= n) {
@@ -23,7 +27,7 @@ public final class TopNSink {
         }
         long heapSizeLong = (long) limit + start;
         if (heapSizeLong > n || heapSizeLong > 100_000L || n <= heapSizeLong * 4) {
-            return SortSink.sort(input, keys, limit, start);
+            return SortSink.sort(input, keys, limit, start, ctx);
         }
         int keep = (int) heapSizeLong;
         int[] heap = new int[keep];

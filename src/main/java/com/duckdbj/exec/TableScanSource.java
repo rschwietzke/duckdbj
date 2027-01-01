@@ -249,6 +249,7 @@ public final class TableScanSource implements PhysicalSource {
                 default -> 0.5;
             };
             case BoundExpr.Between bt -> 0.15;
+            case BoundExpr.InList il -> 0.12;
             default -> 0.5;
         };
     }
@@ -370,6 +371,47 @@ public final class TableScanSource implements PhysicalSource {
                         } else {
                             if (resolvedLikeDict == null) resolvedLikeDict = new boolean[fCount][];
                             resolvedLikeDict[fi] = match;
+                        }
+                    }
+                } else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef cr
+                        && cr.type() == DataType.VARCHAR && !il.values().isEmpty()) {
+                    ColumnSegment seg = segs[cr.index()];
+                    if (seg.isDictionaryEncoded) {
+                        boolean allNonNullConsts = true;
+                        for (BoundExpr v : il.values()) {
+                            if (!(v instanceof BoundExpr.Const c) || c.isNull()) {
+                                allNonNullConsts = false;
+                                break;
+                            }
+                        }
+                        if (allNonNullConsts) {
+                            byte[][] dict = seg.dictBytes;
+                            int ds = dict.length;
+                            boolean[] match = new boolean[ds];
+                            if (il.negated()) {
+                                java.util.Arrays.fill(match, true);
+                            }
+                            for (BoundExpr v : il.values()) {
+                                BoundExpr.Const c = (BoundExpr.Const) v;
+                                int code = seg.findDictCode(c.stringBytes());
+                                if (code >= 0) {
+                                    match[code] = !il.negated();
+                                }
+                            }
+                            int matchCnt = 0;
+                            for (int d = 0; d < ds; d++) {
+                                if (match[d]) matchCnt++;
+                            }
+                            if (matchCnt == 0) {
+                                return; // Zero dictionary entries match IN/NOT IN in this RowGroup!
+                            }
+                            if (matchCnt == ds && seg.nullBits == null) {
+                                if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
+                                filterAllMatched[fi] = true;
+                            } else {
+                                if (resolvedLikeDict == null) resolvedLikeDict = new boolean[fCount][];
+                                resolvedLikeDict[fi] = match;
+                            }
                         }
                     }
                 }
@@ -502,8 +544,11 @@ public final class TableScanSource implements PhysicalSource {
                             continue;
                         }
                     }
-                    if (resolvedLikeDict != null && resolvedLikeDict[fi] != null
-                            && f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
+                    if (resolvedLikeDict != null && resolvedLikeDict[fi] != null) {
+                        BoundExpr.ColRef cr = null;
+                        if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef lcr) cr = lcr;
+                        else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef icr) cr = icr;
+                        if (cr != null) {
                         boolean[] match = resolvedLikeDict[fi];
                         com.duckdbj.vector.StringColumnVector sv =
                                 (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
@@ -546,6 +591,7 @@ public final class TableScanSource implements PhysicalSource {
                             chunk.sel = sel;
                         }
                         continue;
+                        }
                     }
                     remaining = ExprEvaluator.applyFilter(f, chunk, sel, simd);
                     if (remaining == 0) break;

@@ -83,19 +83,55 @@ public final class HashJoinTable {
         return t == DataType.INTEGER || t == DataType.DATE;
     }
 
-    private boolean tryBuildDirectInt(int n) {
+    private boolean tryBuildDirectInt(int n, ExecutionContext ctx) {
         int kc = buildKeyCols[0];
         int[] kCol = payload.intCols[kc];
         boolean hasNulls = payload.nullBits[kc] != null;
         int min = Integer.MAX_VALUE;
         int max = Integer.MIN_VALUE;
         int valid = 0;
-        for (int r = 0; r < n; r++) {
-            if (hasNulls && !payload.isValid(kc, r)) continue;
-            int k = kCol[r];
-            if (k < min) min = k;
-            if (k > max) max = k;
-            valid++;
+        int threads = (ctx != null && n >= 65_536) ? Math.min(ctx.threads(), 8) : 1;
+        if (threads <= 1) {
+            for (int r = 0; r < n; r++) {
+                if (hasNulls && !payload.isValid(kc, r)) continue;
+                int k = kCol[r];
+                if (k < min) min = k;
+                if (k > max) max = k;
+                valid++;
+            }
+        } else {
+            int[] lMin = new int[threads];
+            int[] lMax = new int[threads];
+            int[] lValid = new int[threads];
+            Arrays.fill(lMin, Integer.MAX_VALUE);
+            Arrays.fill(lMax, Integer.MIN_VALUE);
+            int chunk = (n + threads - 1) / threads;
+            List<Future<?>> fs = new ArrayList<>(threads);
+            for (int t = 0; t < threads; t++) {
+                final int tid = t;
+                final int s = t * chunk;
+                final int e = Math.min(n, s + chunk);
+                if (s >= e) break;
+                fs.add(ctx.executor().submit(() -> {
+                    int mn = Integer.MAX_VALUE, mx = Integer.MIN_VALUE, vc = 0;
+                    for (int r = s; r < e; r++) {
+                        if (hasNulls && !payload.isValid(kc, r)) continue;
+                        int k = kCol[r];
+                        if (k < mn) mn = k;
+                        if (k > mx) mx = k;
+                        vc++;
+                    }
+                    lMin[tid] = mn;
+                    lMax[tid] = mx;
+                    lValid[tid] = vc;
+                }));
+            }
+            HashJoinBuildSink.waitAll(fs);
+            for (int t = 0; t < threads; t++) {
+                if (lMin[t] < min) min = lMin[t];
+                if (lMax[t] > max) max = lMax[t];
+                valid += lValid[t];
+            }
         }
         if (valid == 0) {
             return false;
@@ -109,8 +145,22 @@ public final class HashJoinTable {
         if (range <= 0 || range > maxAllowed) {
             return false;
         }
-        int[] direct = new int[(int) range];
-        Arrays.fill(direct, -1);
+        int rLen = (int) range;
+        int[] direct = new int[rLen];
+        if (ctx != null && ctx.threads() > 1 && rLen >= 262_144) {
+            int ft = Math.min(ctx.threads(), 8);
+            int chunk = (rLen + ft - 1) / ft;
+            List<Future<?>> fs = new ArrayList<>(ft);
+            for (int t = 0; t < ft; t++) {
+                final int s = t * chunk;
+                final int e = Math.min(rLen, s + chunk);
+                if (s >= e) break;
+                fs.add(ctx.executor().submit(() -> Arrays.fill(direct, s, e, -1)));
+            }
+            HashJoinBuildSink.waitAll(fs);
+        } else {
+            Arrays.fill(direct, -1);
+        }
         for (int r = 0; r < n; r++) {
             if (hasNulls && !payload.isValid(kc, r)) continue;
             int idx = kCol[r] - min;
@@ -138,7 +188,7 @@ public final class HashJoinTable {
         }
 
         // Try zero-hash DIRECT_INT lookup for dense unique integer/date keys
-        if (mode == Mode.INT_KEY && tryBuildDirectInt(n)) {
+        if (mode == Mode.INT_KEY && tryBuildDirectInt(n, ctx)) {
             return;
         }
 
@@ -162,7 +212,7 @@ public final class HashJoinTable {
         switch (mode) {
             case INT_KEY -> buildIntKey(n, buckets, threads, ctx);
             case LONG_KEY -> buildLongKey(n, buckets, threads, ctx);
-            case STR_KEY -> buildStrKey(n);
+            case STR_KEY -> buildStrKey(n, threads, ctx);
             case GENERAL -> {
                 for (int r = 0; r < n; r++) {
                     if (anyNull(r)) {
@@ -179,7 +229,7 @@ public final class HashJoinTable {
         }
     }
 
-    private void buildStrKey(int n) {
+    private void buildStrKey(int n, int threads, ExecutionContext ctx) {
         int kc = buildKeyCols[0];
         byte[] sb = payload.strBytes[kc];
         int[] so = payload.strOffsets[kc];
@@ -188,17 +238,105 @@ public final class HashJoinTable {
         long[] sh = new long[n];
         this.strHashes = sh;
 
-        for (int r = 0; r < n; r++) {
-            if (hasNulls && !payload.isValid(kc, r)) {
-                next[r] = -1;
-                continue;
+        if (threads <= 1) {
+            for (int r = 0; r < n; r++) {
+                if (hasNulls && !payload.isValid(kc, r)) {
+                    next[r] = -1;
+                    continue;
+                }
+                long h = StringColumnVector.hashBytes(sb, so[r], sl[r]);
+                sh[r] = h;
+                int b = ((int) h) & mask;
+                next[r] = head[b];
+                head[b] = r;
+                if (useBloom) {
+                    int word = ((int) h) & bloomMask;
+                    bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                }
             }
-            long h = StringColumnVector.hashBytes(sb, so[r], sl[r]);
-            sh[r] = h;
-            int b = ((int) h) & mask;
-            next[r] = head[b];
-            head[b] = r;
-            if (useBloom) {
+            return;
+        }
+
+        int parts = Integer.highestOneBit(threads);
+        if (parts < 2) {
+            buildStrKey(n, 1, null);
+            return;
+        }
+        int pMask = parts - 1;
+        int[][] counts = new int[threads][parts];
+        int chunk = (n + threads - 1) / threads;
+        List<Future<?>> fs = new ArrayList<>(threads);
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
+            fs.add(ctx.executor().submit(() -> {
+                int[] lc = counts[tid];
+                for (int r = start; r < end; r++) {
+                    if (hasNulls && !payload.isValid(kc, r)) {
+                        next[r] = -1;
+                        continue;
+                    }
+                    long h = StringColumnVector.hashBytes(sb, so[r], sl[r]);
+                    sh[r] = h;
+                    lc[((int) h) & pMask]++;
+                }
+            }));
+        }
+        HashJoinBuildSink.waitAll(fs);
+
+        int[] partStart = new int[parts + 1];
+        int[][] offsets = new int[threads][parts];
+        int totalValid = 0;
+        for (int p = 0; p < parts; p++) {
+            partStart[p] = totalValid;
+            for (int t = 0; t < threads; t++) {
+                offsets[t][p] = totalValid;
+                totalValid += counts[t][p];
+            }
+        }
+        partStart[parts] = totalValid;
+        int[] partRows = new int[totalValid];
+        fs.clear();
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
+            fs.add(ctx.executor().submit(() -> {
+                int[] lo = offsets[tid];
+                for (int r = start; r < end; r++) {
+                    if (hasNulls && !payload.isValid(kc, r)) continue;
+                    partRows[lo[((int) sh[r]) & pMask]++] = r;
+                }
+            }));
+        }
+        HashJoinBuildSink.waitAll(fs);
+
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
+        fs.clear();
+        for (int p = 0; p < parts; p++) {
+            final int s = partStart[p];
+            final int e = partStart[p + 1];
+            fs.add(ctx.executor().submit(() -> {
+                for (int idx = s; idx < e; idx++) {
+                    int r = partRows[idx];
+                    long h = sh[r];
+                    int b = ((int) h) & mask;
+                    next[r] = head[b];
+                    head[b] = r;
+                    if (parallelBloom) {
+                        int word = ((int) h) & bloomMask;
+                        bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                    }
+                }
+            }));
+        }
+        HashJoinBuildSink.waitAll(fs);
+        if (useBloom && !parallelBloom) {
+            for (int i = 0; i < totalValid; i++) {
+                long h = sh[partRows[i]];
                 int word = ((int) h) & bloomMask;
                 bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
             }
@@ -325,20 +463,28 @@ public final class HashJoinTable {
             return;
         }
 
-        // Parallel hash computation + disjoint bucket linking (lock-free, deterministic!)
+        int parts = Integer.highestOneBit(threads);
+        if (parts < 2) {
+            buildIntKey(n, buckets, 1, null);
+            return;
+        }
+        int pMask = parts - 1;
         int[] hashes = new int[n];
         int[] localMin = new int[threads];
         int[] localMax = new int[threads];
         Arrays.fill(localMin, Integer.MAX_VALUE);
         Arrays.fill(localMax, Integer.MIN_VALUE);
+        int[][] counts = new int[threads][parts];
         int chunk = (n + threads - 1) / threads;
         List<Future<?>> futures = new ArrayList<>(threads);
         for (int t = 0; t < threads; t++) {
             final int tid = t;
             final int start = t * chunk;
             final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
             futures.add(ctx.executor().submit(() -> {
                 int mn = Integer.MAX_VALUE, mx = Integer.MIN_VALUE;
+                int[] lc = counts[tid];
                 for (int r = start; r < end; r++) {
                     if (hasNulls && !payload.isValid(kc, r)) {
                         next[r] = -1;
@@ -347,7 +493,9 @@ public final class HashJoinTable {
                     int k = kCol[r];
                     if (k < mn) mn = k;
                     if (k > mx) mx = k;
-                    hashes[r] = mix32(k);
+                    int h = mix32(k);
+                    hashes[r] = h;
+                    lc[h & pMask]++;
                 }
                 localMin[tid] = mn;
                 localMax[tid] = mx;
@@ -362,33 +510,61 @@ public final class HashJoinTable {
         this.minInt = min;
         this.maxInt = max;
 
-        int bChunk = (buckets + threads - 1) / threads;
+        int[] partStart = new int[parts + 1];
+        int[][] offsets = new int[threads][parts];
+        int totalValid = 0;
+        for (int p = 0; p < parts; p++) {
+            partStart[p] = totalValid;
+            for (int t = 0; t < threads; t++) {
+                offsets[t][p] = totalValid;
+                totalValid += counts[t][p];
+            }
+        }
+        partStart[parts] = totalValid;
+        int[] partRows = new int[totalValid];
         futures.clear();
         for (int t = 0; t < threads; t++) {
-            final int bStart = t * bChunk;
-            final int bEnd = Math.min(buckets, bStart + bChunk);
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
             futures.add(ctx.executor().submit(() -> {
-                for (int r = 0; r < n; r++) {
+                int[] lo = offsets[tid];
+                for (int r = start; r < end; r++) {
                     if (hasNulls && !payload.isValid(kc, r)) continue;
+                    partRows[lo[hashes[r] & pMask]++] = r;
+                }
+            }));
+        }
+        HashJoinBuildSink.waitAll(futures);
+
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
+        futures.clear();
+        for (int p = 0; p < parts; p++) {
+            final int s = partStart[p];
+            final int e = partStart[p + 1];
+            futures.add(ctx.executor().submit(() -> {
+                for (int idx = s; idx < e; idx++) {
+                    int r = partRows[idx];
                     int h = hashes[r];
                     int b = h & mask;
-                    if (b >= bStart && b < bEnd) {
-                        next[r] = head[b];
-                        head[b] = r;
+                    next[r] = head[b];
+                    head[b] = r;
+                    if (parallelBloom) {
+                        int word = h & bloomMask;
+                        bloom[word] |= (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
                     }
                 }
             }));
         }
-        if (useBloom) {
-            // Bloom words can be populated in disjoint word slices or single fast pass after bucket links
-            for (int r = 0; r < n; r++) {
-                if (hasNulls && !payload.isValid(kc, r)) continue;
-                int h = hashes[r];
+        HashJoinBuildSink.waitAll(futures);
+        if (useBloom && !parallelBloom) {
+            for (int i = 0; i < totalValid; i++) {
+                int h = hashes[partRows[i]];
                 int word = h & bloomMask;
                 bloom[word] |= (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
             }
         }
-        HashJoinBuildSink.waitAll(futures);
     }
 
     private void buildLongKey(int n, int buckets, int threads, ExecutionContext ctx) {
@@ -445,19 +621,28 @@ public final class HashJoinTable {
             return;
         }
 
+        int parts = Integer.highestOneBit(threads);
+        if (parts < 2) {
+            buildLongKey(n, buckets, 1, null);
+            return;
+        }
+        int pMask = parts - 1;
         long[] hashes = new long[n];
         long[] localMin = new long[threads];
         long[] localMax = new long[threads];
         Arrays.fill(localMin, Long.MAX_VALUE);
         Arrays.fill(localMax, Long.MIN_VALUE);
+        int[][] counts = new int[threads][parts];
         int chunk = (n + threads - 1) / threads;
         List<Future<?>> futures = new ArrayList<>(threads);
         for (int t = 0; t < threads; t++) {
             final int tid = t;
             final int start = t * chunk;
             final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
             futures.add(ctx.executor().submit(() -> {
                 long mn = Long.MAX_VALUE, mx = Long.MIN_VALUE;
+                int[] lc = counts[tid];
                 for (int r = start; r < end; r++) {
                     if (nullCheck && anyNull(r)) {
                         next[r] = -1;
@@ -466,7 +651,9 @@ public final class HashJoinTable {
                     long k = keys[r];
                     if (k < mn) mn = k;
                     if (k > mx) mx = k;
-                    hashes[r] = mix64(k);
+                    long h = mix64(k);
+                    hashes[r] = h;
+                    lc[((int) h) & pMask]++;
                 }
                 localMin[tid] = mn;
                 localMax[tid] = mx;
@@ -481,32 +668,61 @@ public final class HashJoinTable {
         this.minLong = min;
         this.maxLong = max;
 
-        int bChunk = (buckets + threads - 1) / threads;
+        int[] partStart = new int[parts + 1];
+        int[][] offsets = new int[threads][parts];
+        int totalValid = 0;
+        for (int p = 0; p < parts; p++) {
+            partStart[p] = totalValid;
+            for (int t = 0; t < threads; t++) {
+                offsets[t][p] = totalValid;
+                totalValid += counts[t][p];
+            }
+        }
+        partStart[parts] = totalValid;
+        int[] partRows = new int[totalValid];
         futures.clear();
         for (int t = 0; t < threads; t++) {
-            final int bStart = t * bChunk;
-            final int bEnd = Math.min(buckets, bStart + bChunk);
+            final int tid = t;
+            final int start = t * chunk;
+            final int end = Math.min(n, start + chunk);
+            if (start >= end) break;
             futures.add(ctx.executor().submit(() -> {
-                for (int r = 0; r < n; r++) {
+                int[] lo = offsets[tid];
+                for (int r = start; r < end; r++) {
                     if (nullCheck && anyNull(r)) continue;
+                    partRows[lo[((int) hashes[r]) & pMask]++] = r;
+                }
+            }));
+        }
+        HashJoinBuildSink.waitAll(futures);
+
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
+        futures.clear();
+        for (int p = 0; p < parts; p++) {
+            final int s = partStart[p];
+            final int e = partStart[p + 1];
+            futures.add(ctx.executor().submit(() -> {
+                for (int idx = s; idx < e; idx++) {
+                    int r = partRows[idx];
                     long h = hashes[r];
                     int b = ((int) h) & mask;
-                    if (b >= bStart && b < bEnd) {
-                        next[r] = head[b];
-                        head[b] = r;
+                    next[r] = head[b];
+                    head[b] = r;
+                    if (parallelBloom) {
+                        int word = ((int) h) & bloomMask;
+                        bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
                     }
                 }
             }));
         }
-        if (useBloom) {
-            for (int r = 0; r < n; r++) {
-                if (nullCheck && anyNull(r)) continue;
-                long h = hashes[r];
+        HashJoinBuildSink.waitAll(futures);
+        if (useBloom && !parallelBloom) {
+            for (int i = 0; i < totalValid; i++) {
+                long h = hashes[partRows[i]];
                 int word = ((int) h) & bloomMask;
                 bloom[word] |= (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
             }
         }
-        HashJoinBuildSink.waitAll(futures);
     }
 
     private boolean anyNull(int row) {

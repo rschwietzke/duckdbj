@@ -32,6 +32,8 @@ public sealed interface BoundExpr permits
 
     String pretty();
 
+    default String canonicalKey() { return pretty(); }
+
     record Const(DataType type, Object value, byte[] stringBytes) implements BoundExpr {
         public static Const ofInt(int v) { return new Const(DataType.INTEGER, v, null); }
         public static Const ofLong(long v) { return new Const(DataType.BIGINT, v, null); }
@@ -57,6 +59,19 @@ public sealed interface BoundExpr permits
             if (type == DataType.VARCHAR) return "'" + value + "'";
             return value.toString();
         }
+        @Override public String canonicalKey() {
+            if (value == null) return "NULL:" + type;
+            if (value instanceof int[] arr && stringBytes != null) {
+                return "INTERVAL:" + arr[0] + ":" + new String(stringBytes, StandardCharsets.UTF_8);
+            }
+            if (type == DataType.VARCHAR) {
+                return "VARCHAR:'" + value + "'";
+            }
+            if (type == DataType.DOUBLE) {
+                return "DOUBLE:" + Double.doubleToRawLongBits((Double) value);
+            }
+            return type + ":" + value;
+        }
     }
 
     record ColRef(int index, String name, DataType type) implements BoundExpr {
@@ -69,12 +84,14 @@ public sealed interface BoundExpr permits
             return new ColRef(mapped, name, type);
         }
         @Override public String pretty() { return name; }
+        @Override public String canonicalKey() { return "COL#" + index + ":" + type; }
     }
 
     record Unary(String op, BoundExpr operand, DataType type) implements BoundExpr {
         @Override public void collectColumns(BitSet out) { operand.collectColumns(out); }
         @Override public BoundExpr remap(int[] map) { return new Unary(op, operand.remap(map), type); }
         @Override public String pretty() { return op + "(" + operand.pretty() + ")"; }
+        @Override public String canonicalKey() { return op + "(" + operand.canonicalKey() + "):" + type; }
     }
 
     record Binary(String op, BoundExpr left, BoundExpr right, DataType type) implements BoundExpr {
@@ -87,6 +104,9 @@ public sealed interface BoundExpr permits
         }
         @Override public String pretty() {
             return "(" + left.pretty() + " " + op + " " + right.pretty() + ")";
+        }
+        @Override public String canonicalKey() {
+            return "(" + left.canonicalKey() + " " + op + " " + right.canonicalKey() + "):" + type;
         }
     }
 
@@ -102,6 +122,10 @@ public sealed interface BoundExpr permits
         }
         @Override public String pretty() {
             return expr.pretty() + (negated ? " NOT BETWEEN " : " BETWEEN ") + low.pretty() + " AND " + high.pretty();
+        }
+        @Override public String canonicalKey() {
+            return expr.canonicalKey() + (negated ? " NOT BETWEEN " : " BETWEEN ")
+                    + low.canonicalKey() + " AND " + high.canonicalKey();
         }
     }
 
@@ -142,6 +166,9 @@ public sealed interface BoundExpr permits
         @Override public String pretty() {
             return expr.pretty() + (negated ? " NOT LIKE '" : " LIKE '") + pattern + "'";
         }
+        @Override public String canonicalKey() {
+            return expr.canonicalKey() + (negated ? " NOT LIKE '" : " LIKE '") + pattern + "'";
+        }
     }
 
     record InList(BoundExpr expr, List<BoundExpr> values, boolean negated) implements BoundExpr {
@@ -154,7 +181,22 @@ public sealed interface BoundExpr permits
             return new InList(expr.remap(map), values.stream().map(v -> v.remap(map)).toList(), negated);
         }
         @Override public String pretty() {
-            return expr.pretty() + (negated ? " NOT IN (...)" : " IN (...)");
+            StringBuilder sb = new StringBuilder();
+            sb.append(expr.pretty()).append(negated ? " NOT IN (" : " IN (");
+            for (int i = 0; i < values.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(values.get(i).pretty());
+            }
+            return sb.append(')').toString();
+        }
+        @Override public String canonicalKey() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(expr.canonicalKey()).append(negated ? " NOT IN (" : " IN (");
+            for (int i = 0; i < values.size(); i++) {
+                if (i > 0) sb.append(", ");
+                sb.append(values.get(i).canonicalKey());
+            }
+            return sb.append(')').toString();
         }
     }
 
@@ -165,6 +207,9 @@ public sealed interface BoundExpr permits
         @Override public String pretty() {
             return expr.pretty() + (negated ? " IS NOT NULL" : " IS NULL");
         }
+        @Override public String canonicalKey() {
+            return expr.canonicalKey() + (negated ? " IS NOT NULL" : " IS NULL");
+        }
     }
 
     record Extract(String field, BoundExpr expr) implements BoundExpr {
@@ -172,6 +217,7 @@ public sealed interface BoundExpr permits
         @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
         @Override public BoundExpr remap(int[] map) { return new Extract(field, expr.remap(map)); }
         @Override public String pretty() { return "EXTRACT(" + field + " FROM " + expr.pretty() + ")"; }
+        @Override public String canonicalKey() { return "EXTRACT(" + field + " FROM " + expr.canonicalKey() + ")"; }
     }
 
     record Cast(BoundExpr expr, DataType targetType) implements BoundExpr {
@@ -179,12 +225,14 @@ public sealed interface BoundExpr permits
         @Override public void collectColumns(BitSet out) { expr.collectColumns(out); }
         @Override public BoundExpr remap(int[] map) { return new Cast(expr.remap(map), targetType); }
         @Override public String pretty() { return "CAST(" + expr.pretty() + " AS " + targetType + ")"; }
+        @Override public String canonicalKey() { return "CAST(" + expr.canonicalKey() + " AS " + targetType + ")"; }
     }
 
     record AggRef(int aggIndex, String label, DataType type) implements BoundExpr {
         @Override public void collectColumns(BitSet out) { out.set(aggIndex); }
         @Override public BoundExpr remap(int[] map) { return new AggRef(map[aggIndex], label, type); }
         @Override public String pretty() { return label; }
+        @Override public String canonicalKey() { return "AGG#" + aggIndex + ":" + type; }
     }
 
     record CaseBranch(BoundExpr cond, BoundExpr result) {}
@@ -204,7 +252,26 @@ public sealed interface BoundExpr permits
                     type
             );
         }
-        @Override public String pretty() { return "CASE ... END"; }
+        @Override public String pretty() {
+            StringBuilder sb = new StringBuilder("CASE");
+            for (CaseBranch b : branches) {
+                sb.append(" WHEN ").append(b.cond().pretty()).append(" THEN ").append(b.result().pretty());
+            }
+            if (elseExpr != null) {
+                sb.append(" ELSE ").append(elseExpr.pretty());
+            }
+            return sb.append(" END").toString();
+        }
+        @Override public String canonicalKey() {
+            StringBuilder sb = new StringBuilder("CASE");
+            for (CaseBranch b : branches) {
+                sb.append(" WHEN ").append(b.cond().canonicalKey()).append(" THEN ").append(b.result().canonicalKey());
+            }
+            if (elseExpr != null) {
+                sb.append(" ELSE ").append(elseExpr.canonicalKey());
+            }
+            return sb.append(" END:").append(type).toString();
+        }
     }
 
     record Coalesce(List<BoundExpr> args, DataType type) implements BoundExpr {
@@ -216,6 +283,9 @@ public sealed interface BoundExpr permits
         }
         @Override public String pretty() {
             return "COALESCE(" + String.join(", ", args.stream().map(BoundExpr::pretty).toList()) + ")";
+        }
+        @Override public String canonicalKey() {
+            return "COALESCE(" + String.join(", ", args.stream().map(BoundExpr::canonicalKey).toList()) + "):" + type;
         }
     }
 

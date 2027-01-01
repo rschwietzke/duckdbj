@@ -216,7 +216,7 @@ class SqlAndEngineUnitTest {
         assertArrayEquals(flatSeg.stringOffsets, dec.stringOffsets);
         assertArrayEquals(flatSeg.stringBytes, dec.stringBytes);
 
-        // 7. RAW with nulls
+        // 7. Compressible nullable INTEGER -> TAG_FOR_BITPACK_NULLABLE
         var nb = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.INTEGER, 100);
         for (int i = 0; i < 100; i++) {
             if (i % 7 == 0) nb.appendNull();
@@ -224,11 +224,27 @@ class SqlAndEngineUnitTest {
         }
         var nullSeg = nb.build();
         enc = com.duckdbj.storage.disk.ColumnCodec.encode(nullSeg);
-        assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_RAW, enc.tag());
+        assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_FOR_BITPACK_NULLABLE, enc.tag());
         dec = com.duckdbj.storage.disk.ColumnCodec.decode(nullSeg.type, 100, nullSeg.zoneMap, enc.tag(), enc.bytes());
         assertNotNull(dec.nullBits);
         assertArrayEquals(nullSeg.nullBits, dec.nullBits);
-        assertArrayEquals(nullSeg.intData, dec.intData);
+        for (int i = 0; i < 100; i++) {
+            if (i % 7 != 0) assertEquals(nullSeg.intData[i], dec.intData[i]);
+        }
+
+        // 8. Incompressible nullable INTEGER (full 32-bit range) -> TAG_RAW with nulls
+        var rawNb = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.INTEGER, 100);
+        for (int i = 0; i < 100; i++) {
+            if (i % 7 == 0) rawNb.appendNull();
+            else rawNb.appendInt(i == 1 ? Integer.MIN_VALUE : (i == 2 ? Integer.MAX_VALUE : i));
+        }
+        var rawNullSeg = rawNb.build();
+        enc = com.duckdbj.storage.disk.ColumnCodec.encode(rawNullSeg);
+        assertEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_RAW, enc.tag());
+        dec = com.duckdbj.storage.disk.ColumnCodec.decode(rawNullSeg.type, 100, rawNullSeg.zoneMap, enc.tag(), enc.bytes());
+        assertNotNull(dec.nullBits);
+        assertArrayEquals(rawNullSeg.nullBits, dec.nullBits);
+        assertArrayEquals(rawNullSeg.intData, dec.intData);
     }
 
     @Test
@@ -733,6 +749,633 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testDistinctCaseAndInAggregatesDoNotCollide() {
+        try (DuckDBJ db = new DuckDBJ(2)) {
+            db.execute("CREATE TABLE t (grp VARCHAR, prio VARCHAR, val INTEGER)");
+            var app = db.catalog().require("t").appender();
+            String[] grps = {"MAIL", "SHIP"};
+            String[] prios = {"1-URGENT", "2-HIGH", "3-MEDIUM", "4-NOT SPECIFIED", "5-LOW", null};
+            for (int i = 0; i < 120; i++) {
+                app.beginRow();
+                app.appendString(0, grps[i & 1]);
+                String p = prios[i % prios.length];
+                if (p == null) app.appendNull(1);
+                else app.appendString(1, p);
+                app.appendInt(2, i + 1);
+                app.endRow();
+            }
+            app.commit();
+
+            String sql = """
+                    SELECT
+                        grp,
+                        SUM(CASE WHEN prio = '1-URGENT' OR prio = '2-HIGH' THEN 1 ELSE 0 END) AS high_cnt,
+                        SUM(CASE WHEN prio <> '1-URGENT' AND prio <> '2-HIGH' THEN 1 ELSE 0 END) AS low_cnt,
+                        SUM(CASE WHEN prio IN ('1-URGENT') THEN val ELSE 0 END) AS urgent_sum,
+                        SUM(CASE WHEN prio IN ('2-HIGH', '3-MEDIUM') THEN val ELSE 0 END) AS mid_sum
+                    FROM t
+                    GROUP BY grp
+                    ORDER BY grp
+                    """;
+
+            String plan = db.explain(sql);
+            java.util.Set<String> aggArgs = new java.util.HashSet<>();
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("_agg_arg_\\d+").matcher(plan);
+            while (m.find()) aggArgs.add(m.group());
+            assertEquals(4, aggArgs.size(),
+                    "Distinct CASE/IN aggregates must produce 4 distinct _agg_arg_ projections, got " + aggArgs + ":\n" + plan);
+            assertFalse(plan.contains("IN (...)"), "IN list pretty() should render literal values:\n" + plan);
+            assertFalse(plan.contains("CASE ... END"), "CASE pretty() should render branches:\n" + plan);
+
+            QueryResult res = db.query(sql);
+            assertEquals(2, res.rowCount());
+            // Compute exact expected values in Java
+            for (int g = 0; g < 2; g++) {
+                String grp = grps[g];
+                long expHigh = 0, expLow = 0, expUrgent = 0, expMid = 0;
+                for (int i = 0; i < 120; i++) {
+                    if (!grps[i & 1].equals(grp)) continue;
+                    String p = prios[i % prios.length];
+                    int v = i + 1;
+                    if (p != null) {
+                        if (p.equals("1-URGENT") || p.equals("2-HIGH")) expHigh++;
+                        else expLow++;
+                        if (p.equals("1-URGENT")) expUrgent += v;
+                        if (p.equals("2-HIGH") || p.equals("3-MEDIUM")) expMid += v;
+                    }
+                }
+                assertEquals(grp, res.getValue(g, 0));
+                assertEquals(expHigh, ((Number) res.getValue(g, 1)).longValue(), "high_cnt for " + grp);
+                assertEquals(expLow, ((Number) res.getValue(g, 2)).longValue(), "low_cnt for " + grp);
+                assertEquals(expUrgent, ((Number) res.getValue(g, 3)).longValue(), "urgent_sum for " + grp);
+                assertEquals(expMid, ((Number) res.getValue(g, 4)).longValue(), "mid_sum for " + grp);
+            }
+        }
+    }
+
+    @Test
+    void testOrFactoringAndImpliedSingleTablePushdown() {
+        try (DuckDBJ db = new DuckDBJ(2)) {
+            db.execute("CREATE TABLE part (p_partkey INTEGER, p_brand VARCHAR, p_size INTEGER)");
+            db.execute("CREATE TABLE lineitem (l_partkey INTEGER, l_qty DOUBLE, l_mode VARCHAR)");
+            db.execute("CREATE TABLE n1 (n_key INTEGER, n_name VARCHAR)");
+            db.execute("CREATE TABLE n2 (n_key INTEGER, n_name VARCHAR)");
+            db.execute("CREATE TABLE orders (o_n1 INTEGER, o_n2 INTEGER, o_val DOUBLE)");
+
+            var pa = db.catalog().require("part").appender();
+            String[] brands = {"B1", "B2", "B3"};
+            for (int i = 1; i <= 30; i++) {
+                pa.beginRow();
+                pa.appendInt(0, i);
+                pa.appendString(1, brands[i % 3]);
+                pa.appendInt(2, i);
+                pa.endRow();
+            }
+            pa.commit();
+
+            var la = db.catalog().require("lineitem").appender();
+            String[] modes = {"AIR", "AIR REG", "SHIP", "TRUCK", null};
+            for (int i = 0; i < 60; i++) {
+                la.beginRow();
+                la.appendInt(0, 1 + (i % 30));
+                la.appendDouble(1, (i % 30) + 1.0);
+                String m = modes[i % modes.length];
+                if (m == null) la.appendNull(2);
+                else la.appendString(2, m);
+                la.endRow();
+            }
+            la.commit();
+
+            var n1a = db.catalog().require("n1").appender();
+            var n2a = db.catalog().require("n2").appender();
+            String[] nations = {"FRANCE", "GERMANY", "USA", "JAPAN"};
+            for (int i = 0; i < nations.length; i++) {
+                n1a.beginRow(); n1a.appendInt(0, i); n1a.appendString(1, nations[i]); n1a.endRow();
+                n2a.beginRow(); n2a.appendInt(0, i); n2a.appendString(1, nations[i]); n2a.endRow();
+            }
+            n1a.commit();
+            n2a.commit();
+
+            var oa = db.catalog().require("orders").appender();
+            for (int a = 0; a < nations.length; a++) {
+                for (int b = 0; b < nations.length; b++) {
+                    oa.beginRow();
+                    oa.appendInt(0, a);
+                    oa.appendInt(1, b);
+                    oa.appendDouble(2, (a + 1) * 10.0 + b);
+                    oa.endRow();
+                }
+            }
+            oa.commit();
+
+            // Case A: Q19-style unfactored OR join with reversed equality operand in branch 2
+            String qA = """
+                    SELECT SUM(l_qty) AS total
+                    FROM lineitem, part
+                    WHERE (p_partkey = l_partkey AND p_brand = 'B1' AND l_mode IN ('AIR', 'AIR REG') AND l_qty <= 10)
+                       OR (l_partkey = p_partkey AND p_brand = 'B2' AND l_mode IN ('AIR', 'AIR REG') AND l_qty >= 20)
+                    """;
+            String planA = db.explain(qA);
+            assertFalse(planA.contains("HashJoin(keys=[]"), "OR factoring must extract join key:\n" + planA);
+            assertTrue(planA.contains("Scan(part") && planA.contains("Filters:"), "Expected filters pushed to part/lineitem:\n" + planA);
+            int partLine = planA.indexOf("Scan(part");
+            int lineLine = planA.indexOf("Scan(lineitem");
+            assertTrue(planA.substring(partLine).contains("Filters:") && planA.substring(lineLine).contains("Filters:"),
+                    "Both part and lineitem scans should receive pushed filters:\n" + planA);
+
+            double expA = 0.0;
+            for (int i = 0; i < 60; i++) {
+                int pk = 1 + (i % 30);
+                String br = brands[pk % 3];
+                String m = modes[i % modes.length];
+                double q = (i % 30) + 1.0;
+                boolean okMode = "AIR".equals(m) || "AIR REG".equals(m);
+                if (okMode && ((br.equals("B1") && q <= 10.0) || (br.equals("B2") && q >= 20.0))) {
+                    expA += q;
+                }
+            }
+            assertEquals(expA, ((Number) db.query(qA).getValue(0, 0)).doubleValue(), 1e-6);
+
+            // Case B: Q7-style cross-table OR — must push IN filters to both n1 and n2 AND reject (FR,FR)/(DE,DE)
+            String qB = """
+                    SELECT n1.n_name, n2.n_name, SUM(o_val) AS rev
+                    FROM orders, n1, n2
+                    WHERE o_n1 = n1.n_key
+                      AND o_n2 = n2.n_key
+                      AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
+                           OR (n1.n_name = 'GERMANY' AND n2.n_name = 'FRANCE'))
+                    GROUP BY n1.n_name, n2.n_name
+                    ORDER BY n1.n_name
+                    """;
+            String planB = db.explain(qB);
+            int n1Pos = planB.indexOf("Scan(n1");
+            int n2Pos = planB.indexOf("Scan(n2");
+            assertTrue(n1Pos >= 0 && n2Pos >= 0, "Expected scans for n1 and n2:\n" + planB);
+            int n1End = planB.indexOf("Scan(", n1Pos + 1);
+            int n2End = planB.indexOf("Scan(", n2Pos + 1);
+            String n1Block = planB.substring(n1Pos, n1End >= 0 ? n1End : planB.length());
+            String n2Block = planB.substring(n2Pos, n2End >= 0 ? n2End : planB.length());
+            assertTrue(n1Block.contains("Filters:"), "n1 scan must get implied OR filter:\n" + planB);
+            assertTrue(n2Block.contains("Filters:"), "n2 scan must get implied OR filter:\n" + planB);
+
+            QueryResult resB = db.query(qB);
+            assertEquals(2, resB.rowCount());
+            assertEquals("FRANCE", resB.getValue(0, 0));
+            assertEquals("GERMANY", resB.getValue(0, 1));
+            assertEquals(11.0, ((Number) resB.getValue(0, 2)).doubleValue(), 1e-6);
+            assertEquals("GERMANY", resB.getValue(1, 0));
+            assertEquals("FRANCE", resB.getValue(1, 1));
+            assertEquals(20.0, ((Number) resB.getValue(1, 2)).doubleValue(), 1e-6);
+
+            // Case C: Unsound pushdown guard — branch 2 does not constrain n1
+            String qC = """
+                    SELECT COUNT(*) AS cnt
+                    FROM orders, n1, n2
+                    WHERE o_n1 = n1.n_key
+                      AND o_n2 = n2.n_key
+                      AND ((n1.n_name = 'FRANCE' AND n2.n_name = 'GERMANY')
+                           OR (n2.n_name = 'USA'))
+                    """;
+            // (FRANCE, GERMANY) = 1 + all 4 (*, USA) = 5 rows
+            assertEquals(5L, ((Number) db.query(qC).getValue(0, 0)).longValue());
+
+            // Case D: Dictionary IN / NOT IN with NULLs (3-valued logic)
+            assertEquals(36L, ((Number) db.query("SELECT COUNT(*) FROM lineitem WHERE l_mode IN ('AIR', 'AIR REG', 'SHIP')").getValue(0, 0)).longValue());
+            assertEquals(12L, ((Number) db.query("SELECT COUNT(*) FROM lineitem WHERE l_mode NOT IN ('AIR', 'AIR REG', 'SHIP')").getValue(0, 0)).longValue());
+            assertEquals(0L, ((Number) db.query("SELECT COUNT(*) FROM lineitem WHERE l_mode NOT IN ('AIR', NULL)").getValue(0, 0)).longValue());
+        }
+    }
+
+    @Test
+    void testAggregateEstimateDoesNotOverflowAfterJoinOptimization() {
+        try (DuckDBJ db = new DuckDBJ(2)) {
+            db.execute("CREATE TABLE a (ak INTEGER, av DOUBLE)");
+            db.execute("CREATE TABLE b (bk INTEGER, bv DOUBLE)");
+            db.execute("CREATE TABLE c (ck INTEGER, cv DOUBLE)");
+            var aa = db.catalog().require("a").appender();
+            var ba = db.catalog().require("b").appender();
+            var ca = db.catalog().require("c").appender();
+            for (int i = 0; i < 500; i++) {
+                aa.beginRow(); aa.appendInt(0, i); aa.appendDouble(1, i); aa.endRow();
+                ba.beginRow(); ba.appendInt(0, i); ba.appendDouble(1, i); ba.endRow();
+                ca.beginRow(); ca.appendInt(0, i); ca.appendDouble(1, i); ca.endRow();
+            }
+            aa.commit(); ba.commit(); ca.commit();
+
+            String sql = "SELECT ak, SUM(cv) AS s FROM a, b, c WHERE ak = bk AND bk = ck GROUP BY ak";
+            String plan = db.explain(sql);
+            int aggIdx = plan.indexOf("Aggregate(");
+            assertTrue(aggIdx >= 0, "Expected Aggregate node:\n" + plan);
+            int estIdx = plan.indexOf("est=", aggIdx);
+            int endIdx = plan.indexOf(")", estIdx);
+            long est = Long.parseLong(plan.substring(estIdx + 4, endIdx));
+            assertTrue(est > 0 && est <= 500,
+                    "Aggregate est should reflect post-DP join cardinality (<= 500), got " + est + " in:\n" + plan);
+        }
+    }
+
+    @Test
+    void testNullableNumericColumnCodecCompressionAndRoundTrip() throws Exception {
+        int n = 122_880;
+        Random rng = new Random(99L);
+
+        // 1. INTEGER with 1% NULLs (negative + small positive range)
+        var ib = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.INTEGER, n);
+        // 2. DATE with 1% NULLs
+        var dtab = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.DATE, n);
+        // 3. BIGINT with 1% NULLs (large base + narrow delta)
+        var lb = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.BIGINT, n);
+        // 4. DOUBLE scale=100 with 1% NULLs
+        var db2 = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.DOUBLE, n);
+        // 5. All-NULL INTEGER
+        var allNullInt = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.INTEGER, 1024);
+        // 6. All-NULL DOUBLE
+        var allNullDbl = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.DOUBLE, 1024);
+        // 7. 50%-NULL BIGINT
+        var halfNullLong = new com.duckdbj.storage.ColumnSegment.Builder(com.duckdbj.types.DataType.BIGINT, 4096);
+
+        int baseDate = DateUtil.parseDate("2020-01-01");
+        for (int i = 0; i < n; i++) {
+            boolean isNull = (i % 100 == 0);
+            if (isNull) {
+                ib.appendNull();
+                dtab.appendNull();
+                lb.appendNull();
+                db2.appendNull();
+            } else {
+                ib.appendInt(-50 + rng.nextInt(500));
+                dtab.appendInt(baseDate + rng.nextInt(365));
+                lb.appendLong(100_000_000_000_000L + rng.nextInt(10_000));
+                db2.appendDouble((100 + rng.nextInt(50_000)) / 100.0);
+            }
+        }
+        for (int i = 0; i < 1024; i++) { allNullInt.appendNull(); allNullDbl.appendNull(); }
+        for (int i = 0; i < 4096; i++) {
+            if ((i & 1) == 0) halfNullLong.appendNull();
+            else halfNullLong.appendLong(5_000_000_000L + (i & 255));
+        }
+
+        com.duckdbj.storage.ColumnSegment[] segs = {
+                ib.build(), dtab.build(), lb.build(), db2.build(),
+                allNullInt.build(), allNullDbl.build(), halfNullLong.build()
+        };
+        int[] rawUncompSizes = {n * 4, n * 4, n * 8, n * 8, 1024 * 4, 1024 * 8, 4096 * 8};
+
+        for (int si = 0; si < segs.length; si++) {
+            com.duckdbj.storage.ColumnSegment seg = segs[si];
+            com.duckdbj.storage.disk.ColumnCodec.EncodedBlock enc = com.duckdbj.storage.disk.ColumnCodec.encode(seg);
+            assertNotEquals(com.duckdbj.storage.disk.ColumnCodec.TAG_RAW, enc.tag(),
+                    "Nullable segment #" + si + " (" + seg.type + ") must not fall back to TAG_RAW");
+            assertTrue(enc.bytes().length < rawUncompSizes[si] / 2,
+                    "Nullable segment #" + si + " (" + seg.type + ") expected <50% raw size, got "
+                            + enc.bytes().length + " vs " + rawUncompSizes[si]);
+
+            byte[] padded = Arrays.copyOf(enc.bytes(), enc.bytes().length + 64);
+            for (boolean simd : new boolean[]{false, true}) {
+                for (boolean useScratch : new boolean[]{false, true}) {
+                    var scratch = useScratch ? new com.duckdbj.storage.ColumnSegment.DecodeScratch() : null;
+                    var dec = com.duckdbj.storage.disk.ColumnCodec.decode(
+                            seg.type, seg.rowCount, seg.zoneMap, enc.tag(), padded, enc.bytes().length, scratch, simd);
+                    assertArrayEquals(seg.nullBits, dec.nullBits, "nullBits mismatch for seg #" + si);
+                    for (int r = 0; r < seg.rowCount; r++) {
+                        boolean valid = seg.nullBits == null || (seg.nullBits[r >>> 6] & (1L << (r & 63))) != 0;
+                        if (!valid) continue;
+                        switch (seg.type) {
+                            case INTEGER, DATE -> assertEquals(seg.intData[r], dec.intData[r], "seg #" + si + " r=" + r);
+                            case BIGINT -> assertEquals(seg.longData[r], dec.longData[r], "seg #" + si + " r=" + r);
+                            case DOUBLE -> assertEquals(
+                                    Double.doubleToRawLongBits(seg.doubleData[r]),
+                                    Double.doubleToRawLongBits(dec.doubleData[r]),
+                                    "seg #" + si + " r=" + r);
+                            default -> {}
+                        }
+                    }
+                }
+            }
+        }
+
+        // End-to-end .duckj save/reopen parity in Stream (0L) and Pool (16MB) modes
+        java.nio.file.Path tmp = java.nio.file.Files.createTempFile("duckj_null_codec_", ".duckj");
+        try {
+            String sql = "SELECT COUNT(*), COUNT(k), SUM(k), MIN(k), MAX(k), COUNT(b), SUM(b), COUNT(v), SUM(v), MIN(v), MAX(v) FROM nt";
+            QueryResult expected;
+            try (DuckDBJ db = new DuckDBJ(2)) {
+                db.execute("CREATE TABLE nt (k INTEGER, b BIGINT, v DOUBLE)");
+                var app = db.catalog().require("nt").appender();
+                for (int i = 0; i < 150_000; i++) {
+                    app.beginRow();
+                    if (i % 100 == 0) {
+                        app.appendNull(0); app.appendNull(1); app.appendNull(2);
+                    } else {
+                        app.appendInt(0, (i % 1000) - 250);
+                        app.appendLong(1, 10_000_000_000L + (i % 5000));
+                        app.appendDouble(2, (i % 2000) / 100.0);
+                    }
+                    app.endRow();
+                }
+                app.commit();
+                expected = db.query(sql);
+                db.saveToFile(tmp);
+            }
+            for (long poolBytes : new long[]{0L, 16L * 1024 * 1024}) {
+                try (DuckDBJ reopened = DuckDBJ.open(tmp, 2, poolBytes)) {
+                    QueryResult actual = reopened.query(sql);
+                    assertEquals(expected.rowCount(), actual.rowCount());
+                    for (int c = 0; c < expected.columnCount(); c++) {
+                        assertEquals(String.valueOf(expected.getValue(0, c)), String.valueOf(actual.getValue(0, c)),
+                                "pool=" + poolBytes + " col=" + c);
+                    }
+                }
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmp);
+        }
+    }
+
+    @Test
+    void testProjectOperatorZeroCopyPassThroughAndParity() {
+        var types = new com.duckdbj.types.DataType[]{
+                com.duckdbj.types.DataType.VARCHAR,
+                com.duckdbj.types.DataType.DOUBLE,
+                com.duckdbj.types.DataType.DOUBLE
+        };
+        var input = com.duckdbj.vector.DataChunk.allocate(types, 2048);
+        var sv = (com.duckdbj.vector.StringColumnVector) input.vectors[0];
+        var dv1 = (com.duckdbj.vector.DoubleColumnVector) input.vectors[1];
+        var dv2 = (com.duckdbj.vector.DoubleColumnVector) input.vectors[2];
+        byte[][] dict = {"A".getBytes(StandardCharsets.UTF_8), "B".getBytes(StandardCharsets.UTF_8)};
+        sv.isDictionaryEncoded = true;
+        sv.dictValues = dict;
+        sv.dictSize = 2;
+        sv.ensureDictCodes(2048);
+        for (int i = 0; i < 2048; i++) {
+            sv.dictCodes[i] = i & 1;
+            dv1.data[i] = i * 1.5;
+            dv2.data[i] = (i % 10) * 0.01;
+        }
+        input.count = 2048;
+        var sel = new com.duckdbj.vector.SelectionVector(2048);
+        for (int i = 0; i < 1900; i++) sel.indices[i] = i + (i / 13); // ~93% selectivity, sparse indices
+        sel.size = 1900;
+        input.sel = sel;
+
+        try (var ctx = new com.duckdbj.exec.ExecutionContext(1)) {
+            // Subtest A: pure ColRef projection -> zero-copy pass-through preserving sel & vector refs
+            var pureProj = new com.duckdbj.exec.ProjectOperator(
+                    java.util.List.of(
+                            new com.duckdbj.plan.BoundExpr.ColRef(1, "d1", com.duckdbj.types.DataType.DOUBLE),
+                            new com.duckdbj.plan.BoundExpr.ColRef(0, "s0", com.duckdbj.types.DataType.VARCHAR)
+                    ),
+                    new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.DOUBLE, com.duckdbj.types.DataType.VARCHAR}
+            );
+            var stA = pureProj.createLocalState(ctx);
+            com.duckdbj.vector.DataChunk[] emittedA = new com.duckdbj.vector.DataChunk[1];
+            stA.execute(input, c -> emittedA[0] = c);
+            assertNotNull(emittedA[0]);
+            assertSame(sel, emittedA[0].sel, "Pure ColRef projection must preserve SelectionVector zero-copy");
+            assertEquals(input.count, emittedA[0].count);
+            assertSame(input.vectors[1], emittedA[0].vectors[0]);
+            assertSame(input.vectors[0], emittedA[0].vectors[1]);
+
+            // Subtest B: Q1-style high-selectivity safe DOUBLE arithmetic + ColRef pass-through
+            var exprQ1 = new com.duckdbj.plan.BoundExpr.Binary("*",
+                    new com.duckdbj.plan.BoundExpr.ColRef(1, "d1", com.duckdbj.types.DataType.DOUBLE),
+                    new com.duckdbj.plan.BoundExpr.Binary("-",
+                            com.duckdbj.plan.BoundExpr.Const.ofDouble(1.0),
+                            new com.duckdbj.plan.BoundExpr.ColRef(2, "d2", com.duckdbj.types.DataType.DOUBLE),
+                            com.duckdbj.types.DataType.DOUBLE),
+                    com.duckdbj.types.DataType.DOUBLE);
+            var mixedProj = new com.duckdbj.exec.ProjectOperator(
+                    java.util.List.of(
+                            new com.duckdbj.plan.BoundExpr.ColRef(0, "s0", com.duckdbj.types.DataType.VARCHAR),
+                            new com.duckdbj.plan.BoundExpr.ColRef(1, "d1", com.duckdbj.types.DataType.DOUBLE),
+                            exprQ1
+                    ),
+                    types
+            );
+            var stB = mixedProj.createLocalState(ctx);
+            com.duckdbj.vector.DataChunk[] emittedB = new com.duckdbj.vector.DataChunk[1];
+            stB.execute(input, c -> emittedB[0] = c);
+            assertNotNull(emittedB[0]);
+            assertSame(sel, emittedB[0].sel, "High-selectivity safe DOUBLE projection must preserve SelectionVector zero-copy");
+            assertSame(input.vectors[0], emittedB[0].vectors[0]);
+            assertSame(input.vectors[1], emittedB[0].vectors[1]);
+            var outD = ((com.duckdbj.vector.DoubleColumnVector) emittedB[0].vectors[2]).data;
+            for (int i = 0; i < sel.size; i++) {
+                int r = sel.indices[i];
+                double expected = dv1.data[r] * (1.0 - dv2.data[r]);
+                assertEquals(Double.doubleToRawLongBits(expected), Double.doubleToRawLongBits(outD[r]),
+                        "Bit mismatch at selected slot " + r);
+            }
+
+            // Subtest C: low selectivity (<75%) & division fall back to compaction
+            var lowSel = new com.duckdbj.vector.SelectionVector(2048);
+            for (int i = 0; i < 500; i++) lowSel.indices[i] = i * 4 + 1;
+            lowSel.size = 500;
+            input.sel = lowSel;
+            dv2.data[0] = 0.0; // unselected row has zero
+            var stLow = mixedProj.createLocalState(ctx);
+            com.duckdbj.vector.DataChunk[] emittedLow = new com.duckdbj.vector.DataChunk[1];
+            stLow.execute(input, c -> emittedLow[0] = c);
+            assertNull(emittedLow[0].sel, "Low-selectivity chunk must compact to dense");
+            assertEquals(500, emittedLow[0].count);
+
+            input.sel = sel;
+            var divExpr = new com.duckdbj.plan.BoundExpr.Binary("/",
+                    new com.duckdbj.plan.BoundExpr.ColRef(1, "d1", com.duckdbj.types.DataType.DOUBLE),
+                    new com.duckdbj.plan.BoundExpr.ColRef(2, "d2", com.duckdbj.types.DataType.DOUBLE),
+                    com.duckdbj.types.DataType.DOUBLE);
+            var divProj = new com.duckdbj.exec.ProjectOperator(
+                    java.util.List.of(divExpr),
+                    new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.DOUBLE});
+            var stDiv = divProj.createLocalState(ctx);
+            com.duckdbj.vector.DataChunk[] emittedDiv = new com.duckdbj.vector.DataChunk[1];
+            stDiv.execute(input, c -> emittedDiv[0] = c);
+            assertNull(emittedDiv[0].sel, "Division expression must compact to dense");
+            assertEquals(1900, emittedDiv[0].count);
+
+            dv1.validity.setNull(10, 2048);
+            var stNull = mixedProj.createLocalState(ctx);
+            com.duckdbj.vector.DataChunk[] emittedNull = new com.duckdbj.vector.DataChunk[1];
+            stNull.execute(input, c -> emittedNull[0] = c);
+            assertNull(emittedNull[0].sel, "Nullable computed input must compact to dense");
+            assertEquals(1900, emittedNull[0].count);
+        }
+    }
+
+    @Test
+    void testParallelSortSinkCorrectnessStabilityAndEdgeCases() {
+        int n = 60_000;
+        var types = new com.duckdbj.types.DataType[]{
+                com.duckdbj.types.DataType.INTEGER,
+                com.duckdbj.types.DataType.DOUBLE,
+                com.duckdbj.types.DataType.BIGINT,
+                com.duckdbj.types.DataType.VARCHAR,
+                com.duckdbj.types.DataType.DOUBLE,
+                com.duckdbj.types.DataType.INTEGER // original row id for stability check
+        };
+        var buf = new com.duckdbj.exec.ColumnarBuffer(types, n);
+        Random rng = new Random(777L);
+        for (int i = 0; i < n; i++) {
+            buf.intCols[0][i] = rng.nextInt(200) - 100; // heavy ties for stability test
+            buf.doubleCols[1][i] = (rng.nextInt(10_000) - 5_000) * 0.25;
+            buf.longCols[2][i] = rng.nextLong() % 1_000_000L;
+            byte[] s = ("k_" + (rng.nextInt(5000))).getBytes(StandardCharsets.UTF_8);
+            buf.appendStringRaw(3, i, s, 0, s.length);
+            if (i % 20 == 0) {
+                buf.setNull(4, i);
+            } else {
+                buf.doubleCols[4][i] = (rng.nextInt(2000) - 1000) * 0.5;
+            }
+            buf.intCols[5][i] = i;
+        }
+        buf.rowCount = n;
+
+        var specs = java.util.List.of(
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(1, false),
+                        new com.duckdbj.plan.BoundExpr.SortKey(0, true)), 100, 25_000},
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(0, true)), -1, 0},
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(2, false)), -1, 0},
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(4, true, true)), -1, 0},
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(4, false, false)), -1, 0},
+                new Object[]{java.util.List.of(
+                        new com.duckdbj.plan.BoundExpr.SortKey(3, true)), -1, 0}
+        );
+
+        try (var ctx4 = new com.duckdbj.exec.ExecutionContext(4)) {
+            for (int si = 0; si < specs.size(); si++) {
+                @SuppressWarnings("unchecked")
+                var keys = (java.util.List<com.duckdbj.plan.BoundExpr.SortKey>) specs.get(si)[0];
+                int lim = (Integer) specs.get(si)[1];
+                int off = (Integer) specs.get(si)[2];
+                var seq = com.duckdbj.exec.SortSink.sort(buf, keys, lim, off);
+                var par = com.duckdbj.exec.SortSink.sort(buf, keys, lim, off, ctx4);
+                assertEquals(seq.rowCount, par.rowCount, "case=" + si + " rowCount mismatch");
+                for (int r = 0; r < seq.rowCount; r++) {
+                    for (int c = 0; c < types.length; c++) {
+                        assertEquals(seq.getBoxed(c, r), par.getBoxed(c, r),
+                                "case=" + si + " row=" + r + " col=" + c + " mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void testParallelHashJoinBuildParityAcrossAllModes() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String[] ddls = {
+                    "CREATE TABLE b_direct (k INTEGER, v DOUBLE)",
+                    "CREATE TABLE b_int (k INTEGER, v DOUBLE)",
+                    "CREATE TABLE b_long (k BIGINT, k1 INTEGER, k2 INTEGER, v DOUBLE)",
+                    "CREATE TABLE b_str (k VARCHAR, v DOUBLE)",
+                    "CREATE TABLE p (kd INTEGER, ki INTEGER, kl BIGINT, k1 INTEGER, k2 INTEGER, ks VARCHAR, w DOUBLE)"
+            };
+            for (String ddl : ddls) {
+                db.execute(ddl);
+                st.execute(ddl);
+            }
+
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckj_pjoin_");
+            try {
+                // b_direct: 60K unique dense ints
+                var bd = new StringBuilder();
+                for (int i = 0; i < 60_000; i++) bd.append(i).append(',').append(i * 0.5).append('\n');
+                java.nio.file.Path fbd = dir.resolve("bd.csv");
+                java.nio.file.Files.writeString(fbd, bd);
+
+                // b_int: 60K rows with duplicates and ~5% NULL keys
+                var bi = new StringBuilder();
+                Random rng = new Random(42L);
+                for (int i = 0; i < 60_000; i++) {
+                    if (i % 20 == 0) bi.append(',').append(i).append('\n');
+                    else bi.append(rng.nextInt(30_000)).append(',').append(i & 255).append('\n');
+                }
+                java.nio.file.Path fbi = dir.resolve("bi.csv");
+                java.nio.file.Files.writeString(fbi, bi);
+
+                // b_long: 60K rows (BIGINT + 2xINT composite) with duplicates and NULLs
+                var bl = new StringBuilder();
+                for (int i = 0; i < 60_000; i++) {
+                    if (i % 25 == 0) bl.append(",,,").append(i & 127).append('\n');
+                    else bl.append(10_000_000_000L + rng.nextInt(30_000)).append(',')
+                           .append(rng.nextInt(300)).append(',')
+                           .append(rng.nextInt(100)).append(',')
+                           .append(i & 127).append('\n');
+                }
+                java.nio.file.Path fbl = dir.resolve("bl.csv");
+                java.nio.file.Files.writeString(fbl, bl);
+
+                // b_str: 50K unique strings + NULLs
+                var bs = new StringBuilder();
+                for (int i = 0; i < 50_000; i++) {
+                    if (i % 50 == 0) bs.append(',').append(i & 63).append('\n');
+                    else bs.append("str_key_").append(i).append(',').append(i & 63).append('\n');
+                }
+                java.nio.file.Path fbs = dir.resolve("bs.csv");
+                java.nio.file.Files.writeString(fbs, bs);
+
+                // p: 120K probe rows
+                var pp = new StringBuilder();
+                for (int i = 0; i < 120_000; i++) {
+                    if (i % 17 == 0) {
+                        pp.append(",,,,,,").append(i & 31).append('\n');
+                    } else {
+                        pp.append(rng.nextInt(70_000)).append(',')
+                          .append(rng.nextInt(35_000)).append(',')
+                          .append(10_000_000_000L + rng.nextInt(35_000)).append(',')
+                          .append(rng.nextInt(350)).append(',')
+                          .append(rng.nextInt(120)).append(',')
+                          .append("str_key_").append(rng.nextInt(60_000)).append(',')
+                          .append(i & 31).append('\n');
+                    }
+                }
+                java.nio.file.Path fp = dir.resolve("p.csv");
+                java.nio.file.Files.writeString(fp, pp);
+
+                String[] names = {"b_direct", "b_int", "b_long", "b_str", "p"};
+                java.nio.file.Path[] files = {fbd, fbi, fbl, fbs, fp};
+                for (int i = 0; i < names.length; i++) {
+                    db.loadCsv(names[i], files[i], ',', false);
+                    st.execute("COPY " + names[i] + " FROM '" + files[i].toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+                }
+
+                String[] queries = {
+                        "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM p JOIN b_direct b ON p.kd = b.k",
+                        "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM p JOIN b_int b ON p.ki = b.k",
+                        "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM p JOIN b_long b ON p.kl = b.k",
+                        "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM p JOIN b_long b ON p.k1 = b.k1 AND p.k2 = b.k2",
+                        "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM p JOIN b_str b ON p.ks = b.k"
+                };
+                for (String sql : queries) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        db.setThreads(t);
+                        db.setBloomFilterEnabled(true);
+                        QueryResult actual = db.query(sql);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                    }
+                }
+            } finally {
+                try (var walk = java.nio.file.Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
 }
+
+
 
 

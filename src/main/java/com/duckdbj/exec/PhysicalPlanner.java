@@ -26,11 +26,11 @@ public final class PhysicalPlanner {
                 return sink.outputBuffer();
             }
             ColumnarBuffer input = execute(topN.input(), ctx);
-            return TopNSink.topN(input, topN.keys(), limit, offset);
+            return TopNSink.topN(input, topN.keys(), limit, offset, ctx);
         }
         if (plan instanceof LogicalPlan.Sort sort) {
             ColumnarBuffer input = execute(sort.input(), ctx);
-            return SortSink.sort(input, sort.keys(), -1, 0);
+            return SortSink.sort(input, sort.keys(), -1, 0, ctx);
         }
         if (plan instanceof LogicalPlan.Limit lim) {
             ColumnarBuffer input = execute(lim.input(), ctx);

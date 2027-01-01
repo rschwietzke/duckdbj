@@ -692,7 +692,7 @@ public final class Binder {
         }
 
         int addOrGetAgg(BoundExpr.AggSpec.AggFunc func, BoundExpr arg, DataType outType, String label, boolean distinct) {
-            String key = func + "(" + (distinct ? "DISTINCT " : "") + (arg == null ? "*" : arg.pretty()) + ")";
+            String key = func + "(" + (distinct ? "DISTINCT " : "") + (arg == null ? "*" : arg.canonicalKey()) + ")";
             Integer existing = aggDedupe.get(key);
             if (existing != null) {
                 return groupCount + existing;
@@ -702,7 +702,7 @@ public final class Binder {
                     ? !(arg instanceof BoundExpr.ColRef)
                     : (!(arg instanceof BoundExpr.ColRef) && !(arg instanceof BoundExpr.Const)));
             if (needsProj) {
-                String sig = arg.pretty();
+                String sig = arg.canonicalKey();
                 Integer pIdx = preProjByExpr.get(sig);
                 if (pIdx == null) {
                     pIdx = preProjExprs.size();

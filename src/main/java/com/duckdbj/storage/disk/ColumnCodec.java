@@ -30,6 +30,9 @@ public final class ColumnCodec {
     public static final byte TAG_RAW = 5;
     public static final byte TAG_FOR_LONG_BITPACK = 6;
     public static final byte TAG_FSST_STRING = 7;
+    public static final byte TAG_FOR_BITPACK_NULLABLE = 8;
+    public static final byte TAG_FOR_LONG_BITPACK_NULLABLE = 9;
+    public static final byte TAG_DOUBLE_DECIMAL_BITPACK_NULLABLE = 10;
 
     public record EncodedBlock(byte tag, byte[] bytes) {}
 
@@ -69,7 +72,35 @@ public final class ColumnCodec {
             }
         }
         int nullLen = hasNulls ? seg.nullBits.length * 8 : 0;
-        ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + n * 4).order(ByteOrder.LITTLE_ENDIAN);
+        int rawSize = 4 + nullLen + n * 4;
+        if (hasNulls) {
+            if (zm.validCount == 0) {
+                int compSize = 4 + nullLen + 4 + 1;
+                if (compSize < rawSize) {
+                    ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                    writeNullBits(bb, seg.nullBits);
+                    bb.putInt(0);
+                    bb.put((byte) 0);
+                    return new EncodedBlock(TAG_FOR_BITPACK_NULLABLE, bb.array());
+                }
+            } else {
+                long range = (long) zm.maxInt - (long) zm.minInt;
+                int bw = bitWidth(range);
+                if (bw < 32) {
+                    int words = packedLongWords(n, bw);
+                    int compSize = 4 + nullLen + 4 + 1 + words * 8;
+                    if (compSize < rawSize) {
+                        ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                        writeNullBits(bb, seg.nullBits);
+                        bb.putInt(zm.minInt);
+                        bb.put((byte) bw);
+                        packIntDeltasNullable(seg.intData, seg.nullBits, n, zm.minInt, bw, bb);
+                        return new EncodedBlock(TAG_FOR_BITPACK_NULLABLE, bb.array());
+                    }
+                }
+            }
+        }
+        ByteBuffer bb = ByteBuffer.allocate(rawSize).order(ByteOrder.LITTLE_ENDIAN);
         writeNullBits(bb, seg.nullBits);
         bb.asIntBuffer().put(seg.intData, 0, n);
         return new EncodedBlock(TAG_RAW, bb.array());
@@ -99,7 +130,38 @@ public final class ColumnCodec {
             }
         }
         int nullLen = hasNulls ? seg.nullBits.length * 8 : 0;
-        ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + n * 8).order(ByteOrder.LITTLE_ENDIAN);
+        int rawSize = 4 + nullLen + n * 8;
+        if (hasNulls) {
+            if (zm.validCount == 0) {
+                int compSize = 4 + nullLen + 8 + 1;
+                if (compSize < rawSize) {
+                    ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                    writeNullBits(bb, seg.nullBits);
+                    bb.putLong(0L);
+                    bb.put((byte) 0);
+                    return new EncodedBlock(TAG_FOR_LONG_BITPACK_NULLABLE, bb.array());
+                }
+            } else {
+                long range = zm.maxLong - zm.minLong;
+                boolean overflow = (zm.maxLong >= 0 && zm.minLong < 0 && range < 0);
+                if (!overflow) {
+                    int bw = bitWidth(range);
+                    if (bw <= 56) {
+                        int words = packedLongWords(n, bw);
+                        int compSize = 4 + nullLen + 8 + 1 + words * 8;
+                        if (compSize < rawSize) {
+                            ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                            writeNullBits(bb, seg.nullBits);
+                            bb.putLong(zm.minLong);
+                            bb.put((byte) bw);
+                            packLongDeltasNullable(seg.longData, seg.nullBits, n, zm.minLong, bw, bb);
+                            return new EncodedBlock(TAG_FOR_LONG_BITPACK_NULLABLE, bb.array());
+                        }
+                    }
+                }
+            }
+        }
+        ByteBuffer bb = ByteBuffer.allocate(rawSize).order(ByteOrder.LITTLE_ENDIAN);
         writeNullBits(bb, seg.nullBits);
         bb.asLongBuffer().put(seg.longData, 0, n);
         return new EncodedBlock(TAG_RAW, bb.array());
@@ -125,7 +187,32 @@ public final class ColumnCodec {
             }
         }
         int nullLen = hasNulls ? seg.nullBits.length * 8 : 0;
-        ByteBuffer bb = ByteBuffer.allocate(4 + nullLen + n * 8).order(ByteOrder.LITTLE_ENDIAN);
+        int rawSize = 4 + nullLen + n * 8;
+        if (hasNulls) {
+            if (zm.validCount == 0) {
+                int compSize = 4 + nullLen + 8 + 4 + 1;
+                if (compSize < rawSize) {
+                    ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+                    writeNullBits(bb, seg.nullBits);
+                    bb.putLong(0L);
+                    bb.putInt(1);
+                    bb.put((byte) 0);
+                    return new EncodedBlock(TAG_DOUBLE_DECIMAL_BITPACK_NULLABLE, bb.array());
+                }
+            } else {
+                EncodedBlock decimal = tryEncodeDoubleDecimalNullable(seg.doubleData, seg.nullBits, n, 1);
+                if (decimal == null) {
+                    decimal = tryEncodeDoubleDecimalNullable(seg.doubleData, seg.nullBits, n, 10);
+                }
+                if (decimal == null) {
+                    decimal = tryEncodeDoubleDecimalNullable(seg.doubleData, seg.nullBits, n, 100);
+                }
+                if (decimal != null) {
+                    return decimal;
+                }
+            }
+        }
+        ByteBuffer bb = ByteBuffer.allocate(rawSize).order(ByteOrder.LITTLE_ENDIAN);
         writeNullBits(bb, seg.nullBits);
         bb.asDoubleBuffer().put(seg.doubleData, 0, n);
         return new EncodedBlock(TAG_RAW, bb.array());
@@ -182,6 +269,65 @@ public final class ColumnCodec {
             }
         }
         return new EncodedBlock(TAG_DOUBLE_DECIMAL_BITPACK, bb.array());
+    }
+
+    private static EncodedBlock tryEncodeDoubleDecimalNullable(double[] data, long[] nullBits, int n, int scale) {
+        double dScale = scale;
+        long min = Long.MAX_VALUE;
+        long max = Long.MIN_VALUE;
+        boolean anyValid = false;
+        for (int i = 0; i < n; i++) {
+            if ((nullBits[i >>> 6] & (1L << (i & 63))) == 0) continue;
+            double v = data[i];
+            if (!Double.isFinite(v)) return null;
+            double scaledD = v * dScale;
+            if (Math.abs(scaledD) > 4.5e15) return null;
+            long s = Math.round(scaledD);
+            double reconstructed = s / dScale;
+            if (Double.doubleToRawLongBits(reconstructed) != Double.doubleToRawLongBits(v)) {
+                return null;
+            }
+            anyValid = true;
+            if (s < min) min = s;
+            if (s > max) max = s;
+        }
+        if (!anyValid) return null;
+        if (max > 0 && min < 0 && max > Long.MAX_VALUE + min) return null;
+        long range = max - min;
+        int bw = bitWidth(range);
+        if (bw > 52) return null;
+        int nullLen = nullBits.length * 8;
+        int rawSize = 4 + nullLen + n * 8;
+        int words = packedLongWords(n, bw);
+        int compSize = 4 + nullLen + 8 + 4 + 1 + words * 8;
+        if (compSize >= rawSize) return null;
+
+        ByteBuffer bb = ByteBuffer.allocate(compSize).order(ByteOrder.LITTLE_ENDIAN);
+        writeNullBits(bb, nullBits);
+        bb.putLong(min);
+        bb.putInt(scale);
+        bb.put((byte) bw);
+        if (bw > 0) {
+            long cur = 0;
+            int bitPos = 0;
+            long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
+            for (int i = 0; i < n; i++) {
+                long delta = ((nullBits[i >>> 6] & (1L << (i & 63))) == 0)
+                        ? 0L
+                        : ((Math.round(data[i] * dScale) - min) & mask);
+                cur |= (delta << bitPos);
+                bitPos += bw;
+                if (bitPos >= 64) {
+                    bb.putLong(cur);
+                    bitPos -= 64;
+                    cur = (bitPos == 0) ? 0L : (delta >>> (bw - bitPos));
+                }
+            }
+            if (bitPos > 0) {
+                bb.putLong(cur);
+            }
+        }
+        return new EncodedBlock(TAG_DOUBLE_DECIMAL_BITPACK_NULLABLE, bb.array());
     }
 
     private static EncodedBlock encodeBoolean(ColumnSegment seg, int n, boolean hasNulls) {
@@ -324,6 +470,32 @@ public final class ColumnCodec {
                         raw, bb.position(), rawLen, rowCount, min, dScale, bw, out, simd);
                 yield ColumnSegment.ofDouble(out, rowCount, zm, null);
             }
+            case TAG_FOR_BITPACK_NULLABLE -> {
+                long[] nullBits = readNullBits(bb);
+                int min = bb.getInt();
+                int bw = bb.get() & 0xFF;
+                int[] out = scratch != null ? scratch.ensureInt(rowCount) : new int[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackIntBitpack(raw, bb.position(), rawLen, rowCount, min, bw, out, simd);
+                yield ColumnSegment.ofInt(type, out, rowCount, zm, nullBits);
+            }
+            case TAG_FOR_LONG_BITPACK_NULLABLE -> {
+                long[] nullBits = readNullBits(bb);
+                long min = bb.getLong();
+                int bw = bb.get() & 0xFF;
+                long[] out = scratch != null ? scratch.ensureLong(rowCount) : new long[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackLongBitpack(raw, bb.position(), rawLen, rowCount, min, bw, out, simd);
+                yield ColumnSegment.ofLong(out, rowCount, zm, nullBits);
+            }
+            case TAG_DOUBLE_DECIMAL_BITPACK_NULLABLE -> {
+                long[] nullBits = readNullBits(bb);
+                long min = bb.getLong();
+                double dScale = bb.getInt();
+                int bw = bb.get() & 0xFF;
+                double[] out = scratch != null ? scratch.ensureDouble(rowCount) : new double[rowCount];
+                com.duckdbj.vector.SimdKernels.unpackDoubleDecimalBitpack(
+                        raw, bb.position(), rawLen, rowCount, min, dScale, bw, out, simd);
+                yield ColumnSegment.ofDouble(out, rowCount, zm, nullBits);
+            }
             case TAG_DICT_BITPACK -> {
                 long[] nullBits = readNullBits(bb);
                 int dictSize = bb.getInt();
@@ -465,6 +637,50 @@ public final class ColumnCodec {
         }
     }
 
+    private static void packIntDeltasNullable(int[] data, long[] nullBits, int n, int min, int bw, ByteBuffer bb) {
+        if (bw == 0) return;
+        long cur = 0;
+        int bitPos = 0;
+        long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
+        for (int i = 0; i < n; i++) {
+            long delta = ((nullBits[i >>> 6] & (1L << (i & 63))) == 0)
+                    ? 0L
+                    : (((long) data[i] - (long) min) & mask);
+            cur |= (delta << bitPos);
+            bitPos += bw;
+            if (bitPos >= 64) {
+                bb.putLong(cur);
+                bitPos -= 64;
+                cur = (bitPos == 0) ? 0L : (delta >>> (bw - bitPos));
+            }
+        }
+        if (bitPos > 0) {
+            bb.putLong(cur);
+        }
+    }
+
+    private static void packLongDeltasNullable(long[] data, long[] nullBits, int n, long min, int bw, ByteBuffer bb) {
+        if (bw == 0) return;
+        long cur = 0;
+        int bitPos = 0;
+        long mask = (bw == 64) ? -1L : ((1L << bw) - 1L);
+        for (int i = 0; i < n; i++) {
+            long delta = ((nullBits[i >>> 6] & (1L << (i & 63))) == 0)
+                    ? 0L
+                    : ((data[i] - min) & mask);
+            cur |= (delta << bitPos);
+            bitPos += bw;
+            if (bitPos >= 64) {
+                bb.putLong(cur);
+                bitPos -= 64;
+                cur = (bitPos == 0) ? 0L : (delta >>> (bw - bitPos));
+            }
+        }
+        if (bitPos > 0) {
+            bb.putLong(cur);
+        }
+    }
+
     private static void writeNullBits(ByteBuffer bb, long[] nullBits) {
         if (nullBits == null) {
             bb.putInt(0);
@@ -492,6 +708,9 @@ public final class ColumnCodec {
             case TAG_RAW -> "RAW";
             case TAG_FOR_LONG_BITPACK -> "FOR_LONG_BITPACK";
             case TAG_FSST_STRING -> "FSST_STRING";
+            case TAG_FOR_BITPACK_NULLABLE -> "FOR_BITPACK_NULLABLE";
+            case TAG_FOR_LONG_BITPACK_NULLABLE -> "FOR_LONG_BITPACK_NULLABLE";
+            case TAG_DOUBLE_DECIMAL_BITPACK_NULLABLE -> "DOUBLE_DECIMAL_BITPACK_NULLABLE";
             default -> "UNKNOWN(" + tag + ")";
         };
     }
