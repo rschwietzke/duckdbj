@@ -99,6 +99,8 @@ public final class TableScanSource implements PhysicalSource {
         this.bypassPool = computePoolBypass(bs);
     }
 
+    public static final long FLAT_VARCHAR_EST_BYTES_PER_ROW = 44L;
+
     /**
      * Scan-resistant column-wise buffer pool admission:
      *  - If all projected columns across unpruned RowGroups fit within 95% of maxBytes, cache all columns.
@@ -154,7 +156,7 @@ public final class TableScanSource implements PhysicalSource {
                 case VARCHAR -> {
                     var meta = rg0.blockMeta(projectedCols[p]);
                     boolean dict = meta != null && meta.encodingTag() == com.duckdbj.storage.disk.ColumnCodec.TAG_DICT_BITPACK;
-                    yield dict ? (activeRows * 4L + activeRgs * 2048L) : (activeRows * 24L);
+                    yield dict ? (activeRows * 4L + activeRgs * 2048L) : (activeRows * FLAT_VARCHAR_EST_BYTES_PER_ROW);
                 }
             };
             colEst[p] = est;
