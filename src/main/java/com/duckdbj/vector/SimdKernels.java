@@ -35,9 +35,15 @@ public final class SimdKernels {
     private static final VectorSpecies<Double> D512 = DoubleVector.SPECIES_512;
 
     private static final VectorSpecies<Byte> B256 = ByteVector.SPECIES_256;
+    private static final VectorSpecies<Integer> I128 = IntVector.SPECIES_128;
     private static final VectorSpecies<Integer> I256 = IntVector.SPECIES_256;
     private static final VectorSpecies<Long> L256 = LongVector.SPECIES_256;
     private static final VectorSpecies<Double> D256 = DoubleVector.SPECIES_256;
+
+    private static final int[] LUT4 = new int[16 * 4];
+    private static final int[] POP4 = new int[16];
+    private static final int[] LUT8 = new int[256 * 8];
+    private static final int[] POP8 = new int[256];
 
     @SuppressWarnings("unchecked")
     private static final VectorShuffle<Byte>[] SHUF_512 = new VectorShuffle[26];
@@ -48,6 +54,20 @@ public final class SimdKernels {
     private static final IntVector[] SHIFT_256 = new IntVector[26];
 
     static {
+        for (int m = 0; m < 16; m++) {
+            int cnt = 0;
+            for (int b = 0; b < 4; b++) {
+                if ((m & (1 << b)) != 0) LUT4[(m << 2) + cnt++] = b;
+            }
+            POP4[m] = cnt;
+        }
+        for (int m = 0; m < 256; m++) {
+            int cnt = 0;
+            for (int b = 0; b < 8; b++) {
+                if ((m & (1 << b)) != 0) LUT8[(m << 3) + cnt++] = b;
+            }
+            POP8[m] = cnt;
+        }
         int[] idx64 = new int[64];
         int[] sh16 = new int[16];
         int[] idx32 = new int[32];
@@ -81,15 +101,46 @@ public final class SimdKernels {
 
     private SimdKernels() {}
 
+    private static int compactMask(long bits, int i, int lanes, int[] outSel, int out) {
+        if (bits == 0L) return out;
+        if (lanes == 8) {
+            int m = (int) bits;
+            IntVector.fromArray(I256, LUT8, m << 3).add(i).intoArray(outSel, out);
+            return out + POP8[m];
+        }
+        if (lanes == 4) {
+            int m = (int) bits;
+            IntVector.fromArray(I128, LUT4, m << 2).add(i).intoArray(outSel, out);
+            return out + POP4[m];
+        }
+        if (lanes == 16) {
+            int lo = (int) bits & 0xFF;
+            if (lo != 0) {
+                IntVector.fromArray(I256, LUT8, lo << 3).add(i).intoArray(outSel, out);
+                out += POP8[lo];
+            }
+            int hi = ((int) bits >>> 8) & 0xFF;
+            if (hi != 0) {
+                IntVector.fromArray(I256, LUT8, hi << 3).add(i + 8).intoArray(outSel, out);
+                out += POP8[hi];
+            }
+            return out;
+        }
+        while (bits != 0L) {
+            outSel[out++] = i + Long.numberOfTrailingZeros(bits);
+            bits &= bits - 1L;
+        }
+        return out;
+    }
+
     public static int filterIntRange(int[] data, int count, int low, boolean lowIncl, int high, boolean highIncl,
                                      int[] outSel, boolean simd) {
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterIntRangeScalar(data, count, low, lowIncl, high, highIncl, outSel);
         }
         IntVector vLow = IntVector.broadcast(INT_SPECIES, low);
         IntVector vHigh = IntVector.broadcast(INT_SPECIES, high);
         int lanes = INT_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = INT_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -97,33 +148,25 @@ public final class SimdKernels {
             for (; i < upper; i += lanes) {
                 IntVector v = IntVector.fromArray(INT_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (lowIncl) {
             for (; i < upper; i += lanes) {
                 IntVector v = IntVector.fromArray(INT_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (highIncl) {
             for (; i < upper; i += lanes) {
                 IntVector v = IntVector.fromArray(INT_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else {
             for (; i < upper; i += lanes) {
                 IntVector v = IntVector.fromArray(INT_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         }
         for (; i < count; i++) {
@@ -166,12 +209,11 @@ public final class SimdKernels {
 
     public static int filterIntCmp(int[] data, int count, int val, int cmpOp, int[] outSel, boolean simd) {
         // cmpOp: 0=EQ, 1=NEQ, 2=LT, 3=LE, 4=GT, 5=GE
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterIntCmpScalar(data, count, val, cmpOp, outSel);
         }
         IntVector vVal = IntVector.broadcast(INT_SPECIES, val);
         int lanes = INT_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = INT_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -179,49 +221,37 @@ public final class SimdKernels {
             case 0 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.EQ, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 1 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.NE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 2 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.LT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 3 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.LE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 4 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.GT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 5 -> {
                 for (; i < upper; i += lanes) {
                     long bits = IntVector.fromArray(INT_SPECIES, data, i).compare(VectorOperators.GE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             default -> throw new IllegalArgumentException("Unknown cmpOp: " + cmpOp);
@@ -250,13 +280,12 @@ public final class SimdKernels {
 
     public static int filterDoubleRange(double[] data, int count, double low, boolean lowIncl, double high, boolean highIncl,
                                         int[] outSel, boolean simd) {
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterDoubleRangeScalar(data, count, low, lowIncl, high, highIncl, outSel);
         }
         DoubleVector vLow = DoubleVector.broadcast(DOUBLE_SPECIES, low);
         DoubleVector vHigh = DoubleVector.broadcast(DOUBLE_SPECIES, high);
         int lanes = DOUBLE_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = DOUBLE_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -264,33 +293,25 @@ public final class SimdKernels {
             for (; i < upper; i += lanes) {
                 DoubleVector v = DoubleVector.fromArray(DOUBLE_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (lowIncl) {
             for (; i < upper; i += lanes) {
                 DoubleVector v = DoubleVector.fromArray(DOUBLE_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (highIncl) {
             for (; i < upper; i += lanes) {
                 DoubleVector v = DoubleVector.fromArray(DOUBLE_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else {
             for (; i < upper; i += lanes) {
                 DoubleVector v = DoubleVector.fromArray(DOUBLE_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         }
         for (; i < count; i++) {
@@ -322,12 +343,11 @@ public final class SimdKernels {
     }
 
     public static int filterDoubleCmp(double[] data, int count, double val, int cmpOp, int[] outSel, boolean simd) {
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterDoubleCmpScalar(data, count, val, cmpOp, outSel);
         }
         DoubleVector vVal = DoubleVector.broadcast(DOUBLE_SPECIES, val);
         int lanes = DOUBLE_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = DOUBLE_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -335,49 +355,37 @@ public final class SimdKernels {
             case 0 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.EQ, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 1 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.NE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 2 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.LT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 3 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.LE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 4 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.GT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 5 -> {
                 for (; i < upper; i += lanes) {
                     long bits = DoubleVector.fromArray(DOUBLE_SPECIES, data, i).compare(VectorOperators.GE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             default -> throw new IllegalArgumentException("Unknown cmpOp: " + cmpOp);
@@ -406,13 +414,12 @@ public final class SimdKernels {
 
     public static int filterLongRange(long[] data, int count, long low, boolean lowIncl, long high, boolean highIncl,
                                       int[] outSel, boolean simd) {
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterLongRangeScalar(data, count, low, lowIncl, high, highIncl, outSel);
         }
         LongVector vLow = LongVector.broadcast(LONG_SPECIES, low);
         LongVector vHigh = LongVector.broadcast(LONG_SPECIES, high);
         int lanes = LONG_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = LONG_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -420,33 +427,25 @@ public final class SimdKernels {
             for (; i < upper; i += lanes) {
                 LongVector v = LongVector.fromArray(LONG_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (lowIncl) {
             for (; i < upper; i += lanes) {
                 LongVector v = LongVector.fromArray(LONG_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GE, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else if (highIncl) {
             for (; i < upper; i += lanes) {
                 LongVector v = LongVector.fromArray(LONG_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LE, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         } else {
             for (; i < upper; i += lanes) {
                 LongVector v = LongVector.fromArray(LONG_SPECIES, data, i);
                 long bits = v.compare(VectorOperators.GT, vLow).and(v.compare(VectorOperators.LT, vHigh)).toLong();
-                if (bits == 0L) continue;
-                if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                out = compactMask(bits, i, lanes, outSel, out);
             }
         }
         for (; i < count; i++) {
@@ -478,12 +477,11 @@ public final class SimdKernels {
     }
 
     public static int filterLongCmp(long[] data, int count, long val, int cmpOp, int[] outSel, boolean simd) {
-        if (!simd) {
+        if (!simd || outSel.length < count) {
             return filterLongCmpScalar(data, count, val, cmpOp, outSel);
         }
         LongVector vVal = LongVector.broadcast(LONG_SPECIES, val);
         int lanes = LONG_SPECIES.length();
-        long allMask = (lanes == 64) ? -1L : ((1L << lanes) - 1L);
         int upper = LONG_SPECIES.loopBound(count);
         int out = 0;
         int i = 0;
@@ -491,49 +489,37 @@ public final class SimdKernels {
             case 0 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.EQ, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 1 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.NE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 2 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.LT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 3 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.LE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 4 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.GT, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             case 5 -> {
                 for (; i < upper; i += lanes) {
                     long bits = LongVector.fromArray(LONG_SPECIES, data, i).compare(VectorOperators.GE, vVal).toLong();
-                    if (bits == 0L) continue;
-                    if (bits == allMask) { for (int k = 0; k < lanes; k++) outSel[out + k] = i + k; out += lanes; continue; }
-                    while (bits != 0) { outSel[out++] = i + Long.numberOfTrailingZeros(bits); bits &= bits - 1; }
+                    out = compactMask(bits, i, lanes, outSel, out);
                 }
             }
             default -> throw new IllegalArgumentException("Unknown cmpOp: " + cmpOp);

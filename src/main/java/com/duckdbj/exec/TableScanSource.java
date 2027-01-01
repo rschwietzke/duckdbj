@@ -166,8 +166,8 @@ public final class TableScanSource implements PhysicalSource {
             return bypass; // whole scan fits in pool!
         }
 
-        // Oversized scan: prioritize filter columns, then narrower columns, up to 70% of pool
-        long partialBudget = (maxBytes / 10) * 7;
+        // Oversized scan: prioritize filter columns, then narrower columns, up to 60% of pool
+        long partialBudget = (maxBytes * 3) / 5;
         Integer[] order = new Integer[projectedCols.length];
         for (int p = 0; p < projectedCols.length; p++) order[p] = p;
         java.util.Arrays.sort(order, (a, b) -> {

@@ -1374,6 +1374,292 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testHashJoinTableRadixPartitionShiftCacheLineAlignmentAndNoBloomParity() throws Exception {
+        // 1. Verify cache-line-aligned shift when Bloom filter is active and fits within buckets
+        assertEquals(12, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 16_384, 4, true));
+        assertEquals(11, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 16_384, 8, true));
+        // When Bloom is disabled or too small for 64-byte cache-line isolation, partition by head[] high bits
+        assertEquals(14, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 16_384, 4, false));
+        assertEquals(14, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 16, 4, true));
+        assertEquals(13, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 32, 8, true));
+        assertEquals(14, com.duckdbj.exec.HashJoinTable.radixPartitionShift(65_536, 131_072, 4, true));
+
+        // 2. Verify 1T vs 4T parity for INT_KEY (with duplicates), LONG_KEY, and STR_KEY with bloom=false and bloom=true
+        try (DuckDBJ db = new DuckDBJ(4)) {
+            db.execute("CREATE TABLE hj_int (k INTEGER, v DOUBLE)");
+            db.execute("CREATE TABLE hj_long (k BIGINT, v DOUBLE)");
+            db.execute("CREATE TABLE hj_str (k VARCHAR, v DOUBLE)");
+            db.execute("CREATE TABLE hj_probe (ki INTEGER, kl BIGINT, ks VARCHAR, w DOUBLE)");
+
+            var ai = db.catalog().require("hj_int").appender();
+            var al = db.catalog().require("hj_long").appender();
+            var as = db.catalog().require("hj_str").appender();
+            var ap = db.catalog().require("hj_probe").appender();
+            Random rng = new Random(1337L);
+            for (int i = 0; i < 40_000; i++) {
+                if (i % 19 == 0) {
+                    ai.beginRow(); ai.appendNull(0); ai.appendDouble(1, i); ai.endRow();
+                    al.beginRow(); al.appendNull(0); al.appendDouble(1, i); al.endRow();
+                    as.beginRow(); as.appendNull(0); as.appendDouble(1, i); as.endRow();
+                } else {
+                    int key = rng.nextInt(15_000); // duplicates force INT_KEY (not DIRECT_INT)
+                    ai.beginRow(); ai.appendInt(0, key); ai.appendDouble(1, i & 127); ai.endRow();
+                    al.beginRow(); al.appendLong(0, 1_000_000_000L + key); al.appendDouble(1, i & 127); al.endRow();
+                    as.beginRow(); as.appendString(0, "k_" + key); as.appendDouble(1, i & 127); as.endRow();
+                }
+            }
+            for (int i = 0; i < 60_000; i++) {
+                ap.beginRow();
+                if (i % 23 == 0) {
+                    ap.appendNull(0); ap.appendNull(1); ap.appendNull(2);
+                } else {
+                    int key = rng.nextInt(20_000);
+                    ap.appendInt(0, key);
+                    ap.appendLong(1, 1_000_000_000L + key);
+                    ap.appendString(2, "k_" + key);
+                }
+                ap.appendDouble(3, i & 63);
+                ap.endRow();
+            }
+            ai.commit(); al.commit(); as.commit(); ap.commit();
+
+            String[] queries = {
+                    "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM hj_probe p JOIN hj_int b ON p.ki = b.k",
+                    "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM hj_probe p JOIN hj_long b ON p.kl = b.k",
+                    "SELECT COUNT(*), SUM(b.v), SUM(p.w) FROM hj_probe p JOIN hj_str b ON p.ks = b.k"
+            };
+            for (String sql : queries) {
+                db.setThreads(1);
+                db.setBloomFilterEnabled(false);
+                QueryResult expected = db.query(sql);
+
+                for (boolean bloom : new boolean[]{false, true}) {
+                    db.setThreads(4);
+                    db.setBloomFilterEnabled(bloom);
+                    QueryResult actual = db.query(sql);
+                    assertEquals(expected.rowCount(), actual.rowCount(), sql + " bloom=" + bloom);
+                    assertEquals(expected.getValue(0, 0), actual.getValue(0, 0), sql + " count bloom=" + bloom);
+                    assertEquals((Double) expected.getValue(0, 1), (Double) actual.getValue(0, 1), 1e-6, sql + " sum(b.v) bloom=" + bloom);
+                    assertEquals((Double) expected.getValue(0, 2), (Double) actual.getValue(0, 2), 1e-6, sql + " sum(p.w) bloom=" + bloom);
+                }
+            }
+        }
+    }
+
+    @Test
+    void testCountDistinctVarcharFastPathEdgeCasesAndParity() {
+        var countSpec = new com.duckdbj.plan.BoundExpr.AggSpec(
+                com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.COUNT,
+                new com.duckdbj.plan.BoundExpr.ColRef(1, "v", com.duckdbj.types.DataType.VARCHAR),
+                com.duckdbj.types.DataType.BIGINT, "c", false);
+        var sumSpec = new com.duckdbj.plan.BoundExpr.AggSpec(
+                com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.SUM,
+                new com.duckdbj.plan.BoundExpr.ColRef(1, "v", com.duckdbj.types.DataType.VARCHAR),
+                com.duckdbj.types.DataType.BIGINT, "s", false);
+        var minSpec = new com.duckdbj.plan.BoundExpr.AggSpec(
+                com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.MIN,
+                new com.duckdbj.plan.BoundExpr.ColRef(1, "v", com.duckdbj.types.DataType.VARCHAR),
+                com.duckdbj.types.DataType.VARCHAR, "m", false);
+
+        assertTrue(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                0, new com.duckdbj.types.DataType[0], true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(countSpec)));
+        assertTrue(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                1, new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.VARCHAR}, true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(countSpec, countSpec)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                1, new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.INTEGER}, true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(countSpec)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                2, new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.VARCHAR, com.duckdbj.types.DataType.VARCHAR}, true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(countSpec)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                1, new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.VARCHAR}, true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(sumSpec)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isFastCountDistinctVarcharEligible(
+                1, new com.duckdbj.types.DataType[]{com.duckdbj.types.DataType.VARCHAR}, true, 1, com.duckdbj.types.DataType.VARCHAR, java.util.List.of(minSpec)));
+
+        try (DuckDBJ db = new DuckDBJ(4)) {
+            db.execute("CREATE TABLE cd_empty (grp VARCHAR, val VARCHAR)");
+            db.execute("CREATE TABLE cd_edge (grp VARCHAR, val VARCHAR, keep INTEGER)");
+            db.execute("CREATE TABLE cd_flat (grp VARCHAR, val VARCHAR)");
+
+            var ae = db.catalog().require("cd_edge").appender();
+            String[] vals = {
+                    "",
+                    "a",
+                    "ab",
+                    "abcdefgh",           // len 8
+                    "abcdefghi",          // len 9
+                    "abcdefghijklmnop",   // len 16
+                    "PREFIX12_MIDDLE_A_SUFFIX12", // len 26, same first8 & last8
+                    "PREFIX12_MIDDLE_B_SUFFIX12", // len 26, same first8 & last8
+                    "PREFIX12_MIDDLE_C_SUFFIX12",
+                    "héllo_wörld_ß",      // multi-byte UTF-8
+                    "héllo_wörld_€"
+            };
+            String[] grps = {"g1", "g2", "g3", "g_all_null", "g_filtered_out"};
+            for (int i = 0; i < 25_000; i++) {
+                ae.beginRow();
+                if (i % 50 == 0) {
+                    ae.appendNull(0);
+                    ae.appendString(1, vals[i % vals.length]);
+                    ae.appendInt(2, 1);
+                } else {
+                    String g = grps[i % grps.length];
+                    ae.appendString(0, g);
+                    if (g.equals("g_all_null") || i % 11 == 0) ae.appendNull(1);
+                    else ae.appendString(1, vals[i % vals.length]);
+                    ae.appendInt(2, g.equals("g_filtered_out") ? 0 : 1);
+                }
+                ae.endRow();
+            }
+            ae.commit();
+
+            var af = db.catalog().require("cd_flat").appender();
+            for (int i = 0; i < 22_000; i++) {
+                af.beginRow();
+                // >9000 distinct values in both grp and val so both columns are flat-encoded
+                int gk = i % 9500;
+                int vk = i % 11000;
+                af.appendString(0, "flat_grp_" + gk);
+                if (i % 13 == 0) af.appendNull(1);
+                else af.appendString(1, "PREFIX12_V_" + vk + "_SUFFIX12");
+                af.endRow();
+            }
+            af.commit();
+
+            String[] queries = {
+                    "SELECT COUNT(DISTINCT val) FROM cd_empty",
+                    "SELECT grp, COUNT(DISTINCT val) FROM cd_empty GROUP BY grp ORDER BY grp NULLS FIRST",
+                    "SELECT COUNT(DISTINCT val) FROM cd_edge",
+                    "SELECT grp, COUNT(DISTINCT val) FROM cd_edge GROUP BY grp ORDER BY grp NULLS FIRST",
+                    "SELECT grp, COUNT(DISTINCT val) FROM cd_edge WHERE keep = 1 GROUP BY grp ORDER BY grp NULLS FIRST",
+                    "SELECT grp, COUNT(DISTINCT val), COUNT(DISTINCT val) FROM cd_edge GROUP BY grp ORDER BY grp NULLS FIRST",
+                    "SELECT COUNT(DISTINCT val) FROM cd_flat",
+                    "SELECT grp, COUNT(DISTINCT val) FROM cd_flat GROUP BY grp ORDER BY grp NULLS FIRST"
+            };
+            for (String sql : queries) {
+                db.setThreads(1);
+                db.setSimdEnabled(false);
+                QueryResult expected = db.query(sql);
+
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    QueryResult actual = db.query(sql);
+                    assertEquals(expected.rowCount(), actual.rowCount(), sql + " [T=" + t + "]");
+                    for (int r = 0; r < expected.rowCount(); r++) {
+                        for (int c = 0; c < expected.columnCount(); c++) {
+                            assertEquals(expected.getValue(r, c), actual.getValue(r, c),
+                                    sql + " [T=" + t + ", r=" + r + ", c=" + c + "]");
+                        }
+                    }
+                }
+            }
+            // Explicitly verify empty table & filtered-out group & all-null group semantics
+            QueryResult emptyScalar = db.query("SELECT COUNT(DISTINCT val) FROM cd_empty");
+            assertEquals(1, emptyScalar.rowCount());
+            assertEquals(0L, emptyScalar.getValue(0, 0));
+
+            QueryResult emptyGrp = db.query("SELECT grp, COUNT(DISTINCT val) FROM cd_empty GROUP BY grp");
+            assertEquals(0, emptyGrp.rowCount());
+
+            QueryResult filtered = db.query("SELECT grp, COUNT(DISTINCT val) FROM cd_edge WHERE keep = 1 GROUP BY grp ORDER BY grp NULLS FIRST");
+            for (int r = 0; r < filtered.rowCount(); r++) {
+                assertNotEquals("g_filtered_out", filtered.getValue(r, 0));
+                if ("g_all_null".equals(filtered.getValue(r, 0))) {
+                    assertEquals(0L, filtered.getValue(r, 1));
+                }
+            }
+        }
+    }
+
+    @Test
+    void testSimdBranchlessLutFilterParityAndExactSizedOutSel() {
+        int[] counts = {0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 2047, 2048};
+        Random rng = new Random(2027L);
+        for (int n : counts) {
+            int[] ints = new int[n];
+            long[] longs = new long[n];
+            double[] doubles = new double[n];
+            for (int i = 0; i < n; i++) {
+                if (i == 0) {
+                    ints[i] = Integer.MIN_VALUE;
+                    longs[i] = Long.MIN_VALUE;
+                    doubles[i] = Double.NaN;
+                } else if (i == 1) {
+                    ints[i] = Integer.MAX_VALUE;
+                    longs[i] = Long.MAX_VALUE;
+                    doubles[i] = -0.0;
+                } else if (i == 2) {
+                    ints[i] = 42;
+                    longs[i] = 42L;
+                    doubles[i] = 42.0;
+                } else {
+                    ints[i] = rng.nextInt(100) - 50;
+                    longs[i] = rng.nextInt(100) - 50;
+                    doubles[i] = (i % 29 == 0) ? Double.NaN : (rng.nextInt(100) - 50) * 0.5;
+                }
+            }
+            // Exact-sized output buffers guarantee zero OOB writes on 100%-match/partial/0%-match masks
+            int[] selSc = new int[n];
+            int[] selSi = new int[n];
+            for (boolean li : new boolean[]{false, true}) {
+                for (boolean hi : new boolean[]{false, true}) {
+                    for (int[] bounds : new int[][]{{-20, 20}, {-100, 100}, {100, -100}, {0, 0}}) {
+                        int cs = SimdKernels.filterIntRange(ints, n, bounds[0], li, bounds[1], hi, selSc, false);
+                        int cv = SimdKernels.filterIntRange(ints, n, bounds[0], li, bounds[1], hi, selSi, true);
+                        assertEquals(cs, cv, "intRange n=" + n);
+                        assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+
+                        cs = SimdKernels.filterLongRange(longs, n, bounds[0], li, bounds[1], hi, selSc, false);
+                        cv = SimdKernels.filterLongRange(longs, n, bounds[0], li, bounds[1], hi, selSi, true);
+                        assertEquals(cs, cv, "longRange n=" + n);
+                        assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+
+                        cs = SimdKernels.filterDoubleRange(doubles, n, bounds[0], li, bounds[1], hi, selSc, false);
+                        cv = SimdKernels.filterDoubleRange(doubles, n, bounds[0], li, bounds[1], hi, selSi, true);
+                        assertEquals(cs, cv, "doubleRange n=" + n);
+                        assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+                    }
+                }
+            }
+            for (int op = 0; op < 6; op++) {
+                for (int target : new int[]{-100, 0, 42, 100}) {
+                    int cs = SimdKernels.filterIntCmp(ints, n, target, op, selSc, false);
+                    int cv = SimdKernels.filterIntCmp(ints, n, target, op, selSi, true);
+                    assertEquals(cs, cv, "intCmp n=" + n + " op=" + op);
+                    assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+
+                    cs = SimdKernels.filterLongCmp(longs, n, target, op, selSc, false);
+                    cv = SimdKernels.filterLongCmp(longs, n, target, op, selSi, true);
+                    assertEquals(cs, cv, "longCmp n=" + n + " op=" + op);
+                    assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+
+                    cs = SimdKernels.filterDoubleCmp(doubles, n, target, op, selSc, false);
+                    cv = SimdKernels.filterDoubleCmp(doubles, n, target, op, selSi, true);
+                    assertEquals(cs, cv, "doubleCmp n=" + n + " op=" + op);
+                    assertArrayEquals(Arrays.copyOf(selSc, cs), Arrays.copyOf(selSi, cv));
+                }
+            }
+        }
+
+        // Undersized outSel fallback safety when caller allocates fewer slots than count
+        int[] smallInts = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        long[] smallLongs = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        double[] smallDoubles = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        int[] tiny = new int[2];
+        assertEquals(1, SimdKernels.filterIntCmp(smallInts, smallInts.length, 10, 0, tiny, true));
+        assertEquals(9, tiny[0]);
+        assertEquals(1, SimdKernels.filterIntRange(smallInts, smallInts.length, 10, true, 10, true, tiny, true));
+        assertEquals(9, tiny[0]);
+        assertEquals(1, SimdKernels.filterLongCmp(smallLongs, smallLongs.length, 10L, 0, tiny, true));
+        assertEquals(9, tiny[0]);
+        assertEquals(1, SimdKernels.filterLongRange(smallLongs, smallLongs.length, 10L, true, 10L, true, tiny, true));
+        assertEquals(9, tiny[0]);
+        assertEquals(1, SimdKernels.filterDoubleCmp(smallDoubles, smallDoubles.length, 10.0, 0, tiny, true));
+        assertEquals(9, tiny[0]);
+        assertEquals(1, SimdKernels.filterDoubleRange(smallDoubles, smallDoubles.length, 10.0, true, 10.0, true, tiny, true));
+        assertEquals(9, tiny[0]);
+    }
 }
 
 

@@ -3615,7 +3615,86 @@ public final class HashAggregateSink implements PhysicalSink {
                 sinkOneFlatStringBufferDirect(pb, preHashes, total);
                 return;
             }
+            if (isTwoStr && useStrInline && keyIsNull[0] == null && keyIsNull[1] == null
+                    && pb.nullBits[groupKeyCols[0]] == null && pb.nullBits[groupKeyCols[1]] == null) {
+                sinkTwoFlatStringBufferDirect(pb, preHashes, total);
+                return;
+            }
             sinkGeneralBufferDirect(pb, preHashes, total);
+        }
+
+        private void sinkTwoFlatStringBufferDirect(ColumnarBuffer pb, long[] preHashes, int n) {
+            int kc0 = groupKeyCols[0];
+            int kc1 = groupKeyCols[1];
+            byte[] b0 = pb.strBytes[kc0];
+            int[] o0 = pb.strOffsets[kc0];
+            int[] l0 = pb.strLengths[kc0];
+            byte[] b1 = pb.strBytes[kc1];
+            int[] o1 = pb.strOffsets[kc1];
+            int[] l1 = pb.strLengths[kc1];
+
+            int[] gids = isNoAggs ? null : gidsScratch;
+            if (!isNoAggs) {
+                ensureGids(n);
+                gids = gidsScratch;
+            }
+            int[] sl0 = strLengths[0], sl1 = strLengths[1];
+            long[] sf0 = strFirst8[0], sf1 = strFirst8[1];
+            long[] slast0 = strLast8[0], slast1 = strLast8[1];
+            int[] sl = slots;
+            int sm = slotMask;
+
+            for (int i = 0; i < n; i++) {
+                int off0 = o0[i], len0 = l0[i];
+                int off1 = o1[i], len1 = l1[i];
+                long h = preHashes[i];
+                long f8_0 = loadFirst8(b0, off0, len0);
+                long l8_0 = loadLast8(b0, off0, len0);
+                long f8_1 = loadFirst8(b1, off1, len1);
+                long l8_1 = loadLast8(b1, off1, len1);
+                int s = ((int) h) & sm;
+                int found = -1;
+                while (true) {
+                    int gid = sl[s];
+                    if (gid == -1) break;
+                    if (hashes[gid] == h
+                            && sl0[gid] == len0 && sf0[gid] == f8_0
+                            && sl1[gid] == len1 && sf1[gid] == f8_1
+                            && (len0 <= 8 || (slast0[gid] == l8_0
+                            && (len0 <= 16 || Arrays.equals(strBytes[0], strOffsets[0][gid] + 8, strOffsets[0][gid] + len0 - 8, b0, off0 + 8, off0 + len0 - 8))))
+                            && (len1 <= 8 || (slast1[gid] == l8_1
+                            && (len1 <= 16 || Arrays.equals(strBytes[1], strOffsets[1][gid] + 8, strOffsets[1][gid] + len1 - 8, b1, off1 + 8, off1 + len1 - 8))))) {
+                        found = gid;
+                        break;
+                    }
+                    s = (s + 1) & sm;
+                }
+                if (found == -1) {
+                    if ((groupCount + 1) * 2 >= sl.length) {
+                        rehash(sl.length * 2);
+                        sl = slots;
+                        sm = slotMask;
+                        s = ((int) h) & sm;
+                        while (sl[s] != -1) s = (s + 1) & sm;
+                    }
+                    found = groupCount++;
+                    if (groupCount > capacity) {
+                        ensureGroupCount(groupCount);
+                        sl0 = strLengths[0]; sl1 = strLengths[1];
+                        sf0 = strFirst8[0]; sf1 = strFirst8[1];
+                        slast0 = strLast8[0]; slast1 = strLast8[1];
+                    }
+                    sl[s] = found;
+                    hashes[found] = h;
+                    storeStringKeyPreloaded(0, found, b0, off0, len0, f8_0, l8_0);
+                    storeStringKeyPreloaded(1, found, b1, off1, len1, f8_1, l8_1);
+                    if (hasMinMax) initAggRow(found);
+                }
+                if (gids != null) gids[i] = found;
+            }
+            if (gids != null) {
+                accumulateBufferBatch(pb, n, gids);
+            }
         }
 
         private void sinkOneFlatStringBufferDirect(ColumnarBuffer pb, long[] preHashes, int n) {

@@ -229,6 +229,14 @@ public final class HashJoinTable {
         }
     }
 
+    public static int radixPartitionShift(int buckets, int bloomLen, int parts, boolean useBloom) {
+        int pLog = Integer.numberOfTrailingZeros(parts);
+        if (useBloom && bloomLen >= parts * 8 && bloomLen <= buckets) {
+            return Integer.numberOfTrailingZeros(bloomLen) - pLog;
+        }
+        return Math.max(0, Integer.numberOfTrailingZeros(buckets) - pLog);
+    }
+
     private void buildStrKey(int n, int threads, ExecutionContext ctx) {
         int kc = buildKeyCols[0];
         byte[] sb = payload.strBytes[kc];
@@ -262,6 +270,9 @@ public final class HashJoinTable {
             buildStrKey(n, 1, null);
             return;
         }
+        int buckets = head.length;
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts * 8 && bloom.length <= buckets;
+        final int pShift = radixPartitionShift(buckets, bloom != null ? bloom.length : 0, parts, parallelBloom);
         int pMask = parts - 1;
         int[][] counts = new int[threads][parts];
         int chunk = (n + threads - 1) / threads;
@@ -280,7 +291,7 @@ public final class HashJoinTable {
                     }
                     long h = StringColumnVector.hashBytes(sb, so[r], sl[r]);
                     sh[r] = h;
-                    lc[((int) h) & pMask]++;
+                    lc[(((int) h) >>> pShift) & pMask]++;
                 }
             }));
         }
@@ -308,13 +319,12 @@ public final class HashJoinTable {
                 int[] lo = offsets[tid];
                 for (int r = start; r < end; r++) {
                     if (hasNulls && !payload.isValid(kc, r)) continue;
-                    partRows[lo[((int) sh[r]) & pMask]++] = r;
+                    partRows[lo[(((int) sh[r]) >>> pShift) & pMask]++] = r;
                 }
             }));
         }
         HashJoinBuildSink.waitAll(fs);
 
-        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
         fs.clear();
         for (int p = 0; p < parts; p++) {
             final int s = partStart[p];
@@ -468,6 +478,8 @@ public final class HashJoinTable {
             buildIntKey(n, buckets, 1, null);
             return;
         }
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts * 8 && bloom.length <= buckets;
+        final int pShift = radixPartitionShift(buckets, bloom != null ? bloom.length : 0, parts, parallelBloom);
         int pMask = parts - 1;
         int[] hashes = new int[n];
         int[] localMin = new int[threads];
@@ -495,7 +507,7 @@ public final class HashJoinTable {
                     if (k > mx) mx = k;
                     int h = mix32(k);
                     hashes[r] = h;
-                    lc[h & pMask]++;
+                    lc[(h >>> pShift) & pMask]++;
                 }
                 localMin[tid] = mn;
                 localMax[tid] = mx;
@@ -532,13 +544,12 @@ public final class HashJoinTable {
                 int[] lo = offsets[tid];
                 for (int r = start; r < end; r++) {
                     if (hasNulls && !payload.isValid(kc, r)) continue;
-                    partRows[lo[hashes[r] & pMask]++] = r;
+                    partRows[lo[(hashes[r] >>> pShift) & pMask]++] = r;
                 }
             }));
         }
         HashJoinBuildSink.waitAll(futures);
 
-        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
         futures.clear();
         for (int p = 0; p < parts; p++) {
             final int s = partStart[p];
@@ -626,6 +637,8 @@ public final class HashJoinTable {
             buildLongKey(n, buckets, 1, null);
             return;
         }
+        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts * 8 && bloom.length <= buckets;
+        final int pShift = radixPartitionShift(buckets, bloom != null ? bloom.length : 0, parts, parallelBloom);
         int pMask = parts - 1;
         long[] hashes = new long[n];
         long[] localMin = new long[threads];
@@ -653,7 +666,7 @@ public final class HashJoinTable {
                     if (k > mx) mx = k;
                     long h = mix64(k);
                     hashes[r] = h;
-                    lc[((int) h) & pMask]++;
+                    lc[(((int) h) >>> pShift) & pMask]++;
                 }
                 localMin[tid] = mn;
                 localMax[tid] = mx;
@@ -690,13 +703,12 @@ public final class HashJoinTable {
                 int[] lo = offsets[tid];
                 for (int r = start; r < end; r++) {
                     if (nullCheck && anyNull(r)) continue;
-                    partRows[lo[((int) hashes[r]) & pMask]++] = r;
+                    partRows[lo[(((int) hashes[r]) >>> pShift) & pMask]++] = r;
                 }
             }));
         }
         HashJoinBuildSink.waitAll(futures);
 
-        final boolean parallelBloom = useBloom && bloom != null && bloom.length >= parts;
         futures.clear();
         for (int p = 0; p < parts; p++) {
             final int s = partStart[p];
