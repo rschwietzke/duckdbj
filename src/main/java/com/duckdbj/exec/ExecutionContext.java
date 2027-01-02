@@ -69,7 +69,7 @@ public final class ExecutionContext implements AutoCloseable {
     }
 
     public long operatorSpillThresholdBytes() {
-        return Math.max(1L * 1024 * 1024, memoryLimitBytes / 3L);
+        return Math.max(1L * 1024 * 1024, memoryLimitBytes / 2L);
     }
 
     public void recordSpillBytes(long bytes) {

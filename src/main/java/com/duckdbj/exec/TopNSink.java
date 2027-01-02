@@ -210,7 +210,7 @@ public final class TopNSink {
                 }
             }
             locals.clear();
-            output = TopNSink.topN(merged, keys, limit, offset);
+            output = TopNSink.topN(merged, keys, limit, offset, ctx);
         }
 
         public ColumnarBuffer outputBuffer() {
@@ -342,7 +342,7 @@ public final class TopNSink {
                         int slot = size;
                         writeChunkRowToSlot(chunk, r, slot);
                         heap[size] = slot;
-                        siftUp(heap, size, buf, keys);
+                        siftUpLocal(size);
                         size++;
                         if (size == keep) refreshRoot1();
                     } else if (compareChunkRowToSlotFrom(chunk, r, heap[0], 0) < 0) {
@@ -354,7 +354,7 @@ public final class TopNSink {
             private void replaceRoot(com.duckdbj.vector.DataChunk chunk, int r) {
                 int slot = heap[0];
                 writeChunkRowToSlot(chunk, r, slot);
-                siftDown(heap, size, 0, buf, keys);
+                siftDownLocal(0);
                 if (++strReplacements >= Math.max(256, keep * 8)) {
                     strReplacements = 0;
                     compactStrings();
@@ -451,6 +451,90 @@ public final class TopNSink {
                     if (cmp != 0) return cmp;
                 }
                 return 0;
+            }
+
+            private int compareSlotsFrom(int a, int b, int startKi) {
+                int len = keyCols.length;
+                for (int ki = startKi; ki < len; ki++) {
+                    int col = keyCols[ki];
+                    boolean va = buf.isValid(col, a);
+                    boolean vb = buf.isValid(col, b);
+                    int cmp;
+                    if (!va && !vb) {
+                        cmp = 0;
+                    } else if (!va) {
+                        cmp = keyNullsFirst[ki] ? -1 : 1;
+                    } else if (!vb) {
+                        cmp = keyNullsFirst[ki] ? 1 : -1;
+                    } else {
+                        cmp = switch (keyTypes[ki]) {
+                            case INTEGER, DATE -> Integer.compare(buf.intCols[col][a], buf.intCols[col][b]);
+                            case BIGINT -> Long.compare(buf.longCols[col][a], buf.longCols[col][b]);
+                            case DOUBLE -> Double.compare(buf.doubleCols[col][a], buf.doubleCols[col][b]);
+                            case BOOLEAN -> Byte.compare(buf.boolCols[col][a], buf.boolCols[col][b]);
+                            case VARCHAR -> com.duckdbj.vector.StringColumnVector.compareBytes(
+                                    buf.strBytes[col], buf.strOffsets[col][a], buf.strLengths[col][a],
+                                    buf.strBytes[col], buf.strOffsets[col][b], buf.strLengths[col][b]);
+                        };
+                        if (!keyAsc[ki]) cmp = -cmp;
+                    }
+                    if (cmp != 0) return cmp;
+                }
+                return 0;
+            }
+
+            private int compareSlotsFast(int a, int b) {
+                if (buf.nullBits[key0Col] == null) {
+                    int cmp = switch (key0Type) {
+                        case DOUBLE -> Double.compare(buf.doubleCols[key0Col][a], buf.doubleCols[key0Col][b]);
+                        case INTEGER, DATE -> Integer.compare(buf.intCols[key0Col][a], buf.intCols[key0Col][b]);
+                        case BIGINT -> Long.compare(buf.longCols[key0Col][a], buf.longCols[key0Col][b]);
+                        default -> {
+                            yield -2; // sentinel to fall through
+                        }
+                    };
+                    if (cmp != -2) {
+                        if (cmp != 0) return key0Asc ? cmp : -cmp;
+                        return keyCols.length == 1 ? 0 : compareSlotsFrom(a, b, 1);
+                    }
+                }
+                return compareSlotsFrom(a, b, 0);
+            }
+
+            private void siftUpLocal(int idx) {
+                int[] h = heap;
+                while (idx > 0) {
+                    int parent = (idx - 1) >>> 1;
+                    if (compareSlotsFast(h[idx], h[parent]) > 0) {
+                        int tmp = h[idx];
+                        h[idx] = h[parent];
+                        h[parent] = tmp;
+                        idx = parent;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
+            private void siftDownLocal(int idx) {
+                int[] h = heap;
+                int s = size;
+                while (true) {
+                    int left = (idx << 1) + 1;
+                    if (left >= s) break;
+                    int right = left + 1;
+                    int largest = idx;
+                    if (compareSlotsFast(h[left], h[largest]) > 0) largest = left;
+                    if (right < s && compareSlotsFast(h[right], h[largest]) > 0) largest = right;
+                    if (largest != idx) {
+                        int tmp = h[idx];
+                        h[idx] = h[largest];
+                        h[largest] = tmp;
+                        idx = largest;
+                    } else {
+                        break;
+                    }
+                }
             }
         }
     }

@@ -13,6 +13,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
 
 /**
@@ -26,15 +27,35 @@ import java.util.function.Consumer;
  */
 public final class SpillManager {
     private static final int IO_BUF_BYTES = 65536;
+    private static final int MAX_TLS_BUF_BYTES = 2 * 1024 * 1024;
     private static final int SORT_BLOCK_ROWS = VectorConstants.STANDARD_VECTOR_SIZE;
+    private static final ThreadLocal<ByteBuffer> TLS_IO_BUF = new ThreadLocal<>();
 
     private SpillManager() {}
 
     public record RunMeta(long offset, long length, int rowCount) {}
 
+    private static ByteBuffer acquireTlsBuffer(int needed) {
+        ByteBuffer buf = TLS_IO_BUF.get();
+        if (buf == null || buf.capacity() < needed) {
+            int cap = Math.max(IO_BUF_BYTES, needed);
+            buf = ByteBuffer.allocate(cap).order(ByteOrder.LITTLE_ENDIAN);
+            if (cap <= MAX_TLS_BUF_BYTES) {
+                TLS_IO_BUF.set(buf);
+            }
+        }
+        buf.clear().limit(needed);
+        buf.order(ByteOrder.LITTLE_ENDIAN);
+        return buf;
+    }
+
     public static PartitionedSpillFile createPartitioned(int numPartitions, DataType[] types, ExecutionContext ctx) {
+        return createPartitioned(numPartitions, types, ctx, "duckdbj_spill_agg_");
+    }
+
+    public static PartitionedSpillFile createPartitioned(int numPartitions, DataType[] types, ExecutionContext ctx, String prefix) {
         try {
-            Path p = Files.createTempFile("duckdbj_spill_agg_", ".bin");
+            Path p = Files.createTempFile(prefix, ".bin");
             FileChannel ch = FileChannel.open(p, StandardOpenOption.READ, StandardOpenOption.WRITE);
             return new PartitionedSpillFile(numPartitions, types, p, ch, ctx);
         } catch (IOException e) {
@@ -413,15 +434,175 @@ public final class SpillManager {
         dst.rowCount = n;
     }
 
+    private static int encodedBlockSize(ColumnarBuffer buf, DataType[] types) {
+        int n = buf.rowCount;
+        int size = 4; // n
+        if (n == 0) return size;
+        int nullWords = (n + 63) >>> 6;
+        for (int c = 0; c < types.length; c++) {
+            size += 1; // hasNulls
+            long[] nb = buf.nullBits[c];
+            if (nb != null) {
+                size += 4 + (nullWords << 3);
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> size += n << 2;
+                case BIGINT, DOUBLE -> size += n << 3;
+                case BOOLEAN -> size += n;
+                case VARCHAR -> {
+                    int[] sl = buf.strLengths[c];
+                    int totalBytes = 0;
+                    if (nb == null) {
+                        for (int i = 0; i < n; i++) totalBytes += sl[i];
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            if ((nb[i >>> 6] & (1L << (i & 63))) != 0) totalBytes += sl[i];
+                        }
+                    }
+                    size += (n << 2) + 4 + totalBytes;
+                }
+            }
+        }
+        return size;
+    }
+
+    private static void encodeBlock(ColumnarBuffer buf, DataType[] types, ByteBuffer out) {
+        int n = buf.rowCount;
+        out.putInt(n);
+        if (n == 0) return;
+        int nullWords = (n + 63) >>> 6;
+        for (int c = 0; c < types.length; c++) {
+            long[] nb = buf.nullBits[c];
+            if (nb != null) {
+                out.put((byte) 1);
+                out.putInt(nullWords);
+                out.asLongBuffer().put(nb, 0, nullWords);
+                out.position(out.position() + (nullWords << 3));
+            } else {
+                out.put((byte) 0);
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    out.asIntBuffer().put(buf.intCols[c], 0, n);
+                    out.position(out.position() + (n << 2));
+                }
+                case BIGINT -> {
+                    out.asLongBuffer().put(buf.longCols[c], 0, n);
+                    out.position(out.position() + (n << 3));
+                }
+                case DOUBLE -> {
+                    out.asDoubleBuffer().put(buf.doubleCols[c], 0, n);
+                    out.position(out.position() + (n << 3));
+                }
+                case BOOLEAN -> out.put(buf.boolCols[c], 0, n);
+                case VARCHAR -> {
+                    int[] sl = buf.strLengths[c];
+                    int[] so = buf.strOffsets[c];
+                    byte[] sb = buf.strBytes[c];
+                    int totalBytes = 0;
+                    if (nb == null) {
+                        out.asIntBuffer().put(sl, 0, n);
+                        out.position(out.position() + (n << 2));
+                        for (int i = 0; i < n; i++) totalBytes += sl[i];
+                        out.putInt(totalBytes);
+                        if (totalBytes > 0) {
+                            int base = so[0];
+                            if (so[n - 1] + sl[n - 1] - base == totalBytes) {
+                                out.put(sb, base, totalBytes);
+                            } else {
+                                for (int i = 0; i < n; i++) {
+                                    int len = sl[i];
+                                    if (len > 0) out.put(sb, so[i], len);
+                                }
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int len = ((nb[i >>> 6] & (1L << (i & 63))) != 0) ? sl[i] : 0;
+                            out.putInt(len);
+                            totalBytes += len;
+                        }
+                        out.putInt(totalBytes);
+                        if (totalBytes > 0) {
+                            for (int i = 0; i < n; i++) {
+                                if ((nb[i >>> 6] & (1L << (i & 63))) != 0) {
+                                    int len = sl[i];
+                                    if (len > 0) out.put(sb, so[i], len);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void decodeBlock(ByteBuffer in, ColumnarBuffer dst, DataType[] types) {
+        int n = in.getInt();
+        dst.clear();
+        if (n == 0) return;
+        dst.ensureCapacity(n);
+        for (int c = 0; c < types.length; c++) {
+            byte hasNulls = in.get();
+            if (hasNulls != 0) {
+                int nullWords = in.getInt();
+                int capWords = (Math.max(n, VectorConstants.STANDARD_VECTOR_SIZE) + 63) >>> 6;
+                long[] nb = dst.nullBits[c];
+                if (nb == null || nb.length < Math.max(nullWords, capWords)) {
+                    nb = new long[Math.max(nullWords, capWords)];
+                    Arrays.fill(nb, -1L);
+                    dst.nullBits[c] = nb;
+                }
+                in.asLongBuffer().get(nb, 0, nullWords);
+                in.position(in.position() + (nullWords << 3));
+            } else {
+                dst.nullBits[c] = null;
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    in.asIntBuffer().get(dst.intCols[c], 0, n);
+                    in.position(in.position() + (n << 2));
+                }
+                case BIGINT -> {
+                    in.asLongBuffer().get(dst.longCols[c], 0, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case DOUBLE -> {
+                    in.asDoubleBuffer().get(dst.doubleCols[c], 0, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case BOOLEAN -> in.get(dst.boolCols[c], 0, n);
+                case VARCHAR -> {
+                    int[] sl = dst.strLengths[c];
+                    int[] so = dst.strOffsets[c];
+                    in.asIntBuffer().get(sl, 0, n);
+                    in.position(in.position() + (n << 2));
+                    int pos = 0;
+                    for (int i = 0; i < n; i++) {
+                        so[i] = pos;
+                        pos += sl[i];
+                    }
+                    int totalBytes = in.getInt();
+                    dst.ensureStringCapacity(c, totalBytes);
+                    if (totalBytes > 0) {
+                        in.get(dst.strBytes[c], 0, totalBytes);
+                    }
+                    dst.strBytesUsed[c] = totalBytes;
+                }
+            }
+        }
+        dst.rowCount = n;
+    }
+
     public static final class PartitionedSpillFile implements AutoCloseable {
         private final DataType[] types;
         private final Path tempPath;
         private final FileChannel ch;
         private final ExecutionContext ctx;
         private final List<long[]>[] partBlocks;
-        private final ByteBuffer writeBuf = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
         private long writePos;
-        private boolean closed;
+        private volatile boolean closed;
 
         @SuppressWarnings("unchecked")
         PartitionedSpillFile(int numPartitions, DataType[] types, Path tempPath, FileChannel ch, ExecutionContext ctx) {
@@ -439,20 +620,34 @@ public final class SpillManager {
             return tempPath;
         }
 
-        public synchronized long appendPartition(int p, ColumnarBuffer buf) {
+        public long appendPartition(int p, ColumnarBuffer buf) {
             if (buf.rowCount == 0) return 0L;
-            if (closed) throw new IllegalStateException("PartitionedSpillFile already closed");
-            long start = writePos;
+            // Encode block lock-free into worker's thread-local ByteBuffer
+            int len = encodedBlockSize(buf, types);
+            ByteBuffer bb = acquireTlsBuffer(len);
+            encodeBlock(buf, types, bb);
+            bb.flip();
+
+            rwLock.readLock().lock();
             try {
-                PosWriter w = new PosWriter(ch, start, writeBuf);
-                writeBlock(w, buf, types);
-                long written = w.flush();
-                partBlocks[p].add(new long[]{start, written});
-                writePos = start + written;
-                if (ctx != null) ctx.recordSpillBytes(written);
-                return written;
+                long start;
+                synchronized (this) {
+                    if (closed) throw new IllegalStateException("PartitionedSpillFile already closed");
+                    start = writePos;
+                    writePos += len;
+                    partBlocks[p].add(new long[]{start, len});
+                }
+                long pos = start;
+                while (bb.hasRemaining()) {
+                    int n = ch.write(bb, pos);
+                    pos += n;
+                }
+                if (ctx != null) ctx.recordSpillBytes(len);
+                return len;
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed spilling partition " + p, e);
+            } finally {
+                rwLock.readLock().unlock();
             }
         }
 
@@ -468,34 +663,57 @@ public final class SpillManager {
                 if (src == null || src.isEmpty()) return;
                 blocks = new ArrayList<>(src);
             }
-            ByteBuffer readBuf = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
-            ColumnarBuffer dst = new ColumnarBuffer(types, VectorConstants.STANDARD_VECTOR_SIZE);
+            rwLock.readLock().lock();
             try {
+                if (closed) return;
+                ByteBuffer readBuf = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+                ColumnarBuffer dst = new ColumnarBuffer(types, VectorConstants.STANDARD_VECTOR_SIZE);
                 for (int i = 0; i < blocks.size(); i++) {
                     long[] blk = blocks.get(i);
-                    PosReader r = new PosReader(ch, blk[0], blk[0] + blk[1], readBuf);
-                    readBlockInto(r, dst, types);
+                    long off = blk[0];
+                    int len = (int) blk[1];
+                    if (readBuf.capacity() < len) {
+                        readBuf = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN);
+                    }
+                    readBuf.clear().limit(len);
+                    long pos = off;
+                    while (readBuf.hasRemaining()) {
+                        int n = ch.read(readBuf, pos);
+                        if (n < 0) {
+                            throw new IOException("Unexpected EOF reading spilled partition " + p + " at offset " + pos);
+                        }
+                        pos += n;
+                    }
+                    readBuf.flip();
+                    decodeBlock(readBuf, dst, types);
                     if (dst.rowCount > 0) {
                         blockConsumer.accept(dst);
                     }
                 }
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed reading spilled partition " + p, e);
+            } finally {
+                rwLock.readLock().unlock();
             }
         }
 
         @Override
-        public synchronized void close() {
-            if (closed) return;
-            closed = true;
+        public void close() {
+            rwLock.writeLock().lock();
             try {
-                ch.close();
-            } catch (IOException ignored) {
-            } finally {
+                if (closed) return;
+                closed = true;
                 try {
-                    Files.deleteIfExists(tempPath);
+                    ch.close();
                 } catch (IOException ignored) {
+                } finally {
+                    try {
+                        Files.deleteIfExists(tempPath);
+                    } catch (IOException ignored) {
+                    }
                 }
+            } finally {
+                rwLock.writeLock().unlock();
             }
         }
     }

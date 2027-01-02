@@ -155,6 +155,10 @@ public final class HashAggregateSink implements PhysicalSink {
     private final boolean isTwoStr;
     private final boolean isDictMixedEligible;
     private final boolean isSingleSumDouble;
+    private final boolean isSingleSumDoublePure;
+    private final boolean isSumDoubleAndCountStar;
+    private final int oiSumIdx;
+    private final int oiCntIdx;
     private final boolean isSingleCountStar;
     private final boolean isNoAggs;
     private final boolean hasMinMax;
@@ -260,6 +264,26 @@ public final class HashAggregateSink implements PhysicalSink {
                         || aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.AVG)
                 && aggArgCols[0] >= 0
                 && inputTypes[aggArgCols[0]] == DataType.DOUBLE);
+        this.isSingleSumDoublePure = (this.isSingleSumDouble && aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.SUM);
+        int sumIdx = -1, cntIdx = -1;
+        if (aCount == 2) {
+            BoundExpr.AggSpec s0 = aggs.get(0);
+            BoundExpr.AggSpec s1 = aggs.get(1);
+            if (s0.func() == BoundExpr.AggSpec.AggFunc.SUM && aggArgCols[0] >= 0
+                    && inputTypes[aggArgCols[0]] == DataType.DOUBLE
+                    && s1.func() == BoundExpr.AggSpec.AggFunc.COUNT_STAR) {
+                sumIdx = 0;
+                cntIdx = 1;
+            } else if (s1.func() == BoundExpr.AggSpec.AggFunc.SUM && aggArgCols[1] >= 0
+                    && inputTypes[aggArgCols[1]] == DataType.DOUBLE
+                    && s0.func() == BoundExpr.AggSpec.AggFunc.COUNT_STAR) {
+                sumIdx = 1;
+                cntIdx = 0;
+            }
+        }
+        this.isSumDoubleAndCountStar = (sumIdx >= 0);
+        this.oiSumIdx = sumIdx;
+        this.oiCntIdx = cntIdx;
         this.isSingleCountStar = (aCount == 1 && aggs.get(0).func() == BoundExpr.AggSpec.AggFunc.COUNT_STAR);
         this.isNoAggs = (aCount == 0);
 
@@ -447,6 +471,26 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
             }
         }
+    }
+
+    @Override
+    public void closeOnAbort() {
+        releaseExternalResources();
+    }
+
+    private synchronized void releaseExternalResources() {
+        for (int w = 0; w < adaptiveWorkers.size(); w++) {
+            AdaptiveRadixState aw = adaptiveWorkers.get(w);
+            aw.releaseSpillSlabs();
+            if (aw.preAgg != null) aw.preAgg.releasePackedBlocks();
+        }
+        adaptiveWorkers.clear();
+        SpillManager.PartitionedSpillFile sf = spillFile;
+        if (sf != null) {
+            spillFile = null;
+            sf.close();
+        }
+        sharedParts = null;
     }
 
     @Override
@@ -646,6 +690,8 @@ public final class HashAggregateSink implements PhysicalSink {
         private final boolean simd;
         private final java.util.concurrent.atomic.AtomicInteger remainingPartitions =
                 new java.util.concurrent.atomic.AtomicInteger(RADIX_PARTS);
+        private final java.util.concurrent.atomic.AtomicBoolean closed =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
 
         ExternalAggOutputSource(int numWorkers, int[][] preHeads, int[][] preNexts, int[][] preCounts,
                                 DataType[] drainTypes, byte[][][] dictSnaps, boolean simd) {
@@ -679,6 +725,7 @@ public final class HashAggregateSink implements PhysicalSink {
             LocalOutState st = (LocalOutState) localState;
             try {
                 AggTable[] parts = sharedParts;
+                if (parts == null) return;
                 drainRadixPartition(p, numWorkers, preHeads, preNexts, preCounts, parts, st.drainChunk, simd, st.threadSlotsHolder);
                 AggTable pt = parts[p];
                 parts[p] = null; // detach immediately so at most T partitions stay live
@@ -698,19 +745,15 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
             } finally {
                 if (remainingPartitions.decrementAndGet() == 0) {
-                    for (int w = 0; w < numWorkers; w++) {
-                        AdaptiveRadixState aw = adaptiveWorkers.get(w);
-                        aw.releaseSpillSlabs();
-                        if (aw.preAgg != null) aw.preAgg.releasePackedBlocks();
-                    }
-                    adaptiveWorkers.clear();
-                    SpillManager.PartitionedSpillFile sf = spillFile;
-                    if (sf != null) {
-                        spillFile = null;
-                        sf.close();
-                    }
-                    sharedParts = null;
+                    close();
                 }
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed.compareAndSet(false, true)) {
+                releaseExternalResources();
             }
         }
     }
@@ -828,9 +871,12 @@ public final class HashAggregateSink implements PhysicalSink {
             }
             if (aw.oiLen != null && aw.oiLen[p] > 0) {
                 pt.sinkOneIntDirect(aw.oiK0[p], aw.oiH[p],
-                        aw.oiV != null ? aw.oiV[p] : null, aw.oiLen[p]);
+                        aw.oiV != null ? aw.oiV[p] : null,
+                        aw.oiC != null ? aw.oiC[p] : null,
+                        aw.oiLen[p]);
                 aw.oiK0[p] = null; aw.oiH[p] = null;
                 if (aw.oiV != null) aw.oiV[p] = null;
+                if (aw.oiC != null) aw.oiC[p] = null;
                 aw.oiLen[p] = 0;
             }
             if (aw.osSpillCnt != null && aw.osSpillCnt[p] > 0) {
@@ -1307,7 +1353,7 @@ public final class HashAggregateSink implements PhysicalSink {
         int[][] diK0, diK1, diH;
         double[][] diV;
         int[] diLen;
-        int[][] oiK0, oiH;
+        int[][] oiK0, oiH, oiC;
         double[][] oiV;
         int[] oiLen;
 
@@ -1429,10 +1475,11 @@ public final class HashAggregateSink implements PhysicalSink {
                 this.diH = new int[RADIX_PARTS][];
                 this.diV = isSingleSumDouble ? new double[RADIX_PARTS][] : null;
                 this.diLen = new int[RADIX_PARTS];
-            } else if (isOneInt && (isNoAggs || isSingleCountStar || isSingleSumDouble)) {
+            } else if (isOneInt && (isNoAggs || isSingleCountStar || isSingleSumDouble || isSumDoubleAndCountStar)) {
                 this.oiK0 = new int[RADIX_PARTS][];
                 this.oiH = new int[RADIX_PARTS][];
-                this.oiV = isSingleSumDouble ? new double[RADIX_PARTS][] : null;
+                this.oiV = (isSingleSumDouble || isSumDoubleAndCountStar) ? new double[RADIX_PARTS][] : null;
+                this.oiC = isSumDoubleAndCountStar ? new int[RADIX_PARTS][] : null;
                 this.oiLen = new int[RADIX_PARTS];
             } else if (isOneStrInlineRingEligible) {
                 this.osRings = new long[RADIX_PARTS][];
@@ -1561,7 +1608,7 @@ public final class HashAggregateSink implements PhysicalSink {
                     pt = new AggTable(partInitCap(), preAgg.simd);
                     sharedParts[p] = pt;
                 }
-                pt.sinkOneIntDirect(oiK0[p], oiH[p], oiV != null ? oiV[p] : null, len);
+                pt.sinkOneIntDirect(oiK0[p], oiH[p], oiV != null ? oiV[p] : null, oiC != null ? oiC[p] : null, len);
             }
             maybeActivateExternalSpill();
         }
@@ -1889,7 +1936,7 @@ public final class HashAggregateSink implements PhysicalSink {
             }
             singleRowIdx[0] = r;
             pb.appendRows(chunk, singleRowIdx, 0, 1);
-            if (pb.rowCount >= (externalSpillActive ? 1024 : FLUSH_ROWS)) {
+            if (pb.rowCount >= (externalSpillActive ? 2048 : FLUSH_ROWS)) {
                 flushPartitionBuffer(p, pb);
             }
         }
@@ -2259,12 +2306,56 @@ public final class HashAggregateSink implements PhysicalSink {
                     return;
                 }
 
-                // Direct primitive radix scatter for 1-INT (noAggs / COUNT(*) / SUM(double))
+                // Direct primitive radix scatter for 1-INT (noAggs / COUNT(*) / SUM|AVG(double) / SUM(double)+COUNT(*))
                 if (oiLen != null
                         && chunk.vectors[groupKeyCols[0]].validity.allValid
-                        && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
+                        && (isSumDoubleAndCountStar
+                                ? chunk.vectors[aggArgCols[oiSumIdx]].validity.allValid
+                                : (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid))) {
                     int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                    double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
+                    double[] vd = isSumDoubleAndCountStar
+                            ? ((DoubleColumnVector) chunk.vectors[aggArgCols[oiSumIdx]]).data
+                            : (isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null);
+                    if (isSumDoubleAndCountStar || isSingleSumDoublePure) {
+                        boolean hasCnt = oiC != null;
+                        int i = 0;
+                        while (i < n) {
+                            int r0 = idx != null ? idx[i] : i;
+                            int k0 = d0[r0];
+                            double runSum = vd[r0];
+                            int runCnt = 1;
+                            i++;
+                            while (i < n) {
+                                int r = idx != null ? idx[i] : i;
+                                if (d0[r] != k0) break;
+                                runSum += vd[r];
+                                runCnt++;
+                                i++;
+                            }
+                            int h = HashJoinTable.mix32(k0);
+                            int p = h >>> RADIX_SHIFT;
+                            int pos = oiLen[p];
+                            int[] bk0 = oiK0[p];
+                            if (bk0 == null) {
+                                bk0 = new int[FLUSH_ROWS];
+                                oiK0[p] = bk0;
+                                oiH[p] = new int[FLUSH_ROWS];
+                                oiV[p] = new double[FLUSH_ROWS];
+                                if (hasCnt) oiC[p] = new int[FLUSH_ROWS];
+                            }
+                            bk0[pos] = k0;
+                            oiH[p][pos] = h;
+                            oiV[p][pos] = runSum;
+                            if (hasCnt) oiC[p][pos] = runCnt;
+                            if (++pos == FLUSH_ROWS) {
+                                flushOneIntDirect(p, pos);
+                                oiLen[p] = 0;
+                            } else {
+                                oiLen[p] = pos;
+                            }
+                        }
+                        return;
+                    }
                     for (int i = 0; i < n; i++) {
                         int r = idx != null ? idx[i] : i;
                         int k0 = d0[r];
@@ -2498,7 +2589,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 } else {
                     pb.appendRows(chunk, sortedRowIdx, partOffsets[p], cnt);
                 }
-                if (pb.rowCount >= (externalSpillActive ? 1024 : FLUSH_ROWS)) {
+                if (pb.rowCount >= (externalSpillActive ? 2048 : FLUSH_ROWS)) {
                     flushPartitionBuffer(p, pb);
                 }
             }
@@ -2862,8 +2953,30 @@ public final class HashAggregateSink implements PhysicalSink {
             int delta = newCap - capacity;
             capacity = newCap;
             if (delta > 0 && !isScalar) {
-                long estPerRow = 8L + (long) gCount * 16L + (long) aCount * 16L;
-                approxAggBytes.addAndGet((long) delta * estPerRow);
+                long estPerRow = 0L;
+                if (usePackedThreeInt) {
+                    estPerRow += 16L;
+                } else if (hashes != null) {
+                    estPerRow += 8L;
+                }
+                for (int g = 0; g < gCount; g++) {
+                    if (intKeys[g] != null) estPerRow += 4L;
+                    if (longKeys[g] != null) estPerRow += 8L;
+                    if (doubleKeys[g] != null) estPerRow += 8L;
+                    if (boolKeys[g] != null) estPerRow += 1L;
+                    if (strLengths[g] != null) estPerRow += 24L;
+                }
+                for (int a = 0; a < aCount; a++) {
+                    if (countStates[a] != null) estPerRow += 8L;
+                    if (doubleStates[a] != null) estPerRow += 8L;
+                    if (longStates[a] != null) estPerRow += 8L;
+                    if (intStates[a] != null) estPerRow += 4L;
+                    if (boolStates[a] != null) estPerRow += 1L;
+                    if (aggStrValues[a] != null) estPerRow += 8L;
+                }
+                if (estPerRow > 0L) {
+                    approxAggBytes.addAndGet((long) delta * estPerRow);
+                }
             }
         }
 
@@ -4233,7 +4346,7 @@ public final class HashAggregateSink implements PhysicalSink {
             }
         }
 
-        void sinkOneIntDirect(int[] k0s, int[] hs, double[] vs, int len) {
+        void sinkOneIntDirect(int[] k0s, int[] hs, double[] vs, int[] rc, int len) {
             int[] ik0 = intKeys[0];
             if (isNoAggs) {
                 for (int i = 0; i < len; i++) {
@@ -4295,6 +4408,49 @@ public final class HashAggregateSink implements PhysicalSink {
                         continue;
                     }
                     cs[found]++;
+                }
+                return;
+            }
+            if (isSumDoubleAndCountStar) {
+                double[] ds = doubleStates[oiSumIdx];
+                long[] cs = countStates[oiCntIdx];
+                long[] scs = countStates[oiSumIdx];
+                for (int i = 0; i < len; i++) {
+                    int k0 = k0s[i], h = hs[i];
+                    long c = rc != null ? rc[i] : 1L;
+                    int s = h & slotMask;
+                    int found = -1;
+                    while (true) {
+                        int gid = slots[s];
+                        if (gid == -1) break;
+                        if (ik0[gid] == k0) { found = gid; break; }
+                        s = (s + 1) & slotMask;
+                    }
+                    if (found == -1) {
+                        if ((groupCount + 1) * 2 >= slots.length) {
+                            rehash(slots.length * 2);
+                            s = h & slotMask;
+                            while (slots[s] != -1) s = (s + 1) & slotMask;
+                        }
+                        found = groupCount++;
+                        if (groupCount > capacity) {
+                            ensureGroupCount(groupCount);
+                            ik0 = intKeys[0];
+                            ds = doubleStates[oiSumIdx];
+                            cs = countStates[oiCntIdx];
+                            scs = countStates[oiSumIdx];
+                        }
+                        slots[s] = found;
+                        hashes[found] = h;
+                        ik0[found] = k0;
+                        ds[found] = vs[i];
+                        cs[found] = c;
+                        if (scs != null) scs[found] = c;
+                        continue;
+                    }
+                    ds[found] += vs[i];
+                    cs[found] += c;
+                    if (scs != null) scs[found] += c;
                 }
                 return;
             }
@@ -9148,8 +9304,10 @@ public final class HashAggregateSink implements PhysicalSink {
             }
             long[] blk = packedBlocks[bi];
             if (blk == null) {
-                blk = AggBlockPool.acquireLongBlock(PackedSchema.BLK_SIZE * pkSchema.rowWords);
+                long words = (long) PackedSchema.BLK_SIZE * pkSchema.rowWords;
+                blk = AggBlockPool.acquireLongBlock((int) words);
                 packedBlocks[bi] = blk;
+                approxAggBytes.addAndGet(words * 8L);
             }
             return blk;
         }

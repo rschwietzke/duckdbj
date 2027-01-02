@@ -17,38 +17,49 @@ public final class PipelineExecutor {
 
     public static void execute(PhysicalSource source, List<PhysicalOperator> operators,
                                PhysicalSink sink, ExecutionContext ctx) {
-        int morsels = source.morselCount();
-        int numThreads = Math.min(ctx.threads(), Math.max(1, morsels));
-
-        if (morsels == 0) {
-            sink.finalizeSink(ctx);
-            return;
-        }
-
-        if (numThreads <= 1) {
-            runWorker(source, operators, sink, ctx, new AtomicInteger(0), morsels);
-            sink.finalizeSink(ctx);
-            return;
-        }
-
-        AtomicInteger nextMorsel = new AtomicInteger(0);
-        List<Future<?>> futures = new ArrayList<>(numThreads);
-        for (int t = 0; t < numThreads; t++) {
-            futures.add(ctx.executor().submit(() -> runWorker(source, operators, sink, ctx, nextMorsel, morsels)));
-        }
         try {
-            for (Future<?> f : futures) {
-                f.get();
+            int morsels = source.morselCount();
+            int numThreads = Math.min(ctx.threads(), Math.max(1, morsels));
+
+            if (morsels == 0) {
+                sink.finalizeSink(ctx);
+                return;
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("Pipeline execution interrupted", e);
-        } catch (ExecutionException e) {
-            Throwable c = e.getCause();
-            if (c instanceof RuntimeException re) throw re;
-            throw new RuntimeException("Pipeline execution failed", c);
+
+            if (numThreads <= 1) {
+                runWorker(source, operators, sink, ctx, new AtomicInteger(0), morsels);
+                sink.finalizeSink(ctx);
+                return;
+            }
+
+            AtomicInteger nextMorsel = new AtomicInteger(0);
+            List<Future<?>> futures = new ArrayList<>(numThreads);
+            for (int t = 0; t < numThreads; t++) {
+                futures.add(ctx.executor().submit(() -> runWorker(source, operators, sink, ctx, nextMorsel, morsels)));
+            }
+            try {
+                for (Future<?> f : futures) {
+                    f.get();
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Pipeline execution interrupted", e);
+            } catch (ExecutionException e) {
+                Throwable c = e.getCause();
+                if (c instanceof RuntimeException re) throw re;
+                throw new RuntimeException("Pipeline execution failed", c);
+            }
+            sink.finalizeSink(ctx);
+        } catch (Throwable t) {
+            try {
+                sink.closeOnAbort();
+            } catch (Throwable ignored) {}
+            throw t;
+        } finally {
+            try {
+                source.close();
+            } catch (Throwable ignored) {}
         }
-        sink.finalizeSink(ctx);
     }
 
     private static void runWorker(PhysicalSource source, List<PhysicalOperator> operators,

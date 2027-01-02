@@ -19,6 +19,7 @@ import com.duckdbj.vector.VectorConstants;
  */
 public final class HashJoinProbeOperator implements PhysicalOperator {
     private final HashJoinBuildSink buildSink;
+    private final HashJoinTable fixedTable;
     private final int[] probeKeyCols;
     private final DataType[] outputTypes;
     private final BoundExpr residualFilter;
@@ -27,6 +28,17 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
     public HashJoinProbeOperator(HashJoinBuildSink buildSink, int[] probeKeyCols,
                                  DataType[] outputTypes, BoundExpr residualFilter, int buildColCount) {
         this.buildSink = buildSink;
+        this.fixedTable = null;
+        this.probeKeyCols = probeKeyCols;
+        this.outputTypes = outputTypes;
+        this.residualFilter = residualFilter;
+        this.buildColCount = buildColCount;
+    }
+
+    public HashJoinProbeOperator(HashJoinTable fixedTable, int[] probeKeyCols,
+                                 DataType[] outputTypes, BoundExpr residualFilter, int buildColCount) {
+        this.buildSink = null;
+        this.fixedTable = fixedTable;
         this.probeKeyCols = probeKeyCols;
         this.outputTypes = outputTypes;
         this.residualFilter = residualFilter;
@@ -39,7 +51,7 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
 
     @Override
     public LocalState createLocalState(ExecutionContext ctx) {
-        HashJoinTable ht = buildSink.hashTable();
+        HashJoinTable ht = fixedTable != null ? fixedTable : buildSink.hashTable();
         DataChunk out = DataChunk.allocate(outputTypes, VectorConstants.STANDARD_VECTOR_SIZE);
         SelectionVector selScratch = residualFilter != null ? new SelectionVector(VectorConstants.STANDARD_VECTOR_SIZE) : null;
         return new ProbeState(ht, out, selScratch, ctx.isSimdEnabled());

@@ -18,7 +18,7 @@ public final class PhysicalPlanner {
         if (plan instanceof LogicalPlan.TopN topN) {
             int limit = topN.limit();
             int offset = Math.max(0, topN.offset());
-            if (limit > 0 && !topN.keys().isEmpty() && (long) limit + offset <= 4096L) {
+            if (!topN.keys().isEmpty() && canUseStreamingTopN(topN.outputTypes(), limit, offset, ctx)) {
                 PipelineChain chain = buildPipeline(topN.input(), ctx);
                 TopNSink.StreamingTopNSink sink = new TopNSink.StreamingTopNSink(
                         topN.outputTypes(), topN.keys(), limit, offset);
@@ -57,6 +57,29 @@ public final class PhysicalPlanner {
         return holder[0];
     }
 
+    private static boolean canUseStreamingTopN(DataType[] types, int limit, int offset, ExecutionContext ctx) {
+        if (limit <= 0) {
+            return false;
+        }
+        long keep = (long) limit + Math.max(0, offset);
+        if (keep <= 4096L) {
+            return true;
+        }
+        if (keep > 100_000L) {
+            return false;
+        }
+        long estRowBytes = 16L;
+        for (DataType t : types) {
+            estRowBytes += switch (t) {
+                case INTEGER, DATE -> 4L;
+                case BIGINT, DOUBLE -> 8L;
+                case BOOLEAN -> 1L;
+                case VARCHAR -> 32L;
+            };
+        }
+        return keep * estRowBytes * Math.max(1, ctx.threads()) <= ctx.operatorSpillThresholdBytes() / 2L;
+    }
+
     private record PipelineChain(PhysicalSource source, List<PhysicalOperator> operators) {}
 
     private static PipelineChain buildPipeline(LogicalPlan plan, ExecutionContext ctx) {
@@ -80,6 +103,24 @@ public final class PhysicalPlanner {
                 PipelineChain buildChain = buildPipeline(j.build(), ctx);
                 HashJoinBuildSink buildSink = new HashJoinBuildSink(j.build().outputTypes(), j.buildKeyCols());
                 PipelineExecutor.execute(buildChain.source, buildChain.operators, buildSink, ctx);
+
+                if (buildSink.isSpilled()) {
+                    SpillManager.PartitionedSpillFile buildSpill = buildSink.buildSpillFile();
+                    PipelineChain probeChain = buildPipeline(j.probe(), ctx);
+                    GraceHashJoin.ProbeSpillSink probeSink = new GraceHashJoin.ProbeSpillSink(
+                            buildSpill, j.probe().outputTypes(), j.probeKeyCols());
+                    try {
+                        PipelineExecutor.execute(probeChain.source, probeChain.operators, probeSink, ctx);
+                    } catch (Throwable t) {
+                        buildSpill.close();
+                        throw t;
+                    }
+                    yield new PipelineChain(new GraceHashJoin.GraceJoinSource(
+                            buildSpill, probeSink.probeSpillFile(),
+                            j.build().outputTypes(), j.buildKeyCols(),
+                            j.probe().outputTypes(), j.probeKeyCols(),
+                            j.outputTypes(), j.residualFilter()), new ArrayList<>());
+                }
 
                 HashJoinTable ht = buildSink.hashTable();
                 if (ht.payload.rowCount == 0

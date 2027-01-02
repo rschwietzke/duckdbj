@@ -1,16 +1,34 @@
 package com.duckdbj.exec;
 
 import com.duckdbj.types.DataType;
+import com.duckdbj.vector.BooleanColumnVector;
 import com.duckdbj.vector.DataChunk;
+import com.duckdbj.vector.DoubleColumnVector;
+import com.duckdbj.vector.IntColumnVector;
+import com.duckdbj.vector.LongColumnVector;
+import com.duckdbj.vector.SelectionVector;
+import com.duckdbj.vector.StringColumnVector;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class HashJoinBuildSink implements PhysicalSink {
+    public static final int GRACE_PARTS = 64;
+    public static final int GRACE_SHIFT = 26;
+    private static final int GRACE_FLUSH_ROWS = 1024;
+
     private final DataType[] buildTypes;
     private final int[] buildKeyCols;
     private final List<ColumnarBuffer> localBuffers = new ArrayList<>();
+    private final List<ColumnarBuffer[]> workerPartBuffers = new ArrayList<>();
+    private final AtomicLong approxBuildBytes = new AtomicLong();
+    private volatile long spillBudgetBytes = Long.MAX_VALUE;
+    private volatile boolean externalSpillActive = false;
+    private volatile ExecutionContext execCtx;
+    private SpillManager.PartitionedSpillFile buildSpill;
+    private boolean spilled;
     private HashJoinTable hashTable;
 
     public HashJoinBuildSink(DataType[] buildTypes, int[] buildKeyCols) {
@@ -18,29 +36,265 @@ public final class HashJoinBuildSink implements PhysicalSink {
         this.buildKeyCols = buildKeyCols;
     }
 
-    @Override
-    public LocalSinkState createLocalState(ExecutionContext ctx) {
-        ColumnarBuffer local = new ColumnarBuffer(buildTypes, 1024);
-        return new LocalState(local);
+    public boolean isSpilled() {
+        return spilled;
     }
 
-    private record LocalState(ColumnarBuffer buf) implements LocalSinkState {
+    public SpillManager.PartitionedSpillFile buildSpillFile() {
+        return buildSpill;
+    }
+
+    static boolean anyKeyNull(DataChunk chunk, int row, int[] keyCols) {
+        for (int i = 0; i < keyCols.length; i++) {
+            int kc = keyCols[i];
+            if (!chunk.vectors[kc].validity.allValid && !chunk.vectors[kc].validity.isValid(row)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean anyBufKeyNull(ColumnarBuffer buf, int row, int[] keyCols) {
+        for (int i = 0; i < keyCols.length; i++) {
+            int kc = keyCols[i];
+            if (buf.nullBits[kc] != null && !buf.isValid(kc, row)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static long hashJoinRow(DataChunk chunk, int row, int[] keyCols, DataType[] types) {
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < keyCols.length; i++) {
+            int kc = keyCols[i];
+            long kh = switch (types[kc]) {
+                case INTEGER, DATE -> HashJoinTable.mix64(((IntColumnVector) chunk.vectors[kc]).data[row]);
+                case BIGINT -> HashJoinTable.mix64(((LongColumnVector) chunk.vectors[kc]).data[row]);
+                case DOUBLE -> {
+                    double d = ((DoubleColumnVector) chunk.vectors[kc]).data[row];
+                    yield HashJoinTable.mix64(d == 0.0 ? 0L : Double.doubleToRawLongBits(d));
+                }
+                case BOOLEAN -> ((BooleanColumnVector) chunk.vectors[kc]).data[row];
+                case VARCHAR -> {
+                    StringColumnVector sv = (StringColumnVector) chunk.vectors[kc];
+                    yield StringColumnVector.hashBytes(sv.getBytesRef(row), sv.getOffset(row), sv.getLength(row));
+                }
+            };
+            h = HashJoinTable.mix64(h ^ kh);
+        }
+        return h;
+    }
+
+    static long hashJoinBufRow(ColumnarBuffer buf, int row, int[] keyCols, DataType[] types) {
+        long h = 0xcbf29ce484222325L;
+        for (int i = 0; i < keyCols.length; i++) {
+            int kc = keyCols[i];
+            long kh = switch (types[kc]) {
+                case INTEGER, DATE -> HashJoinTable.mix64(buf.intCols[kc][row]);
+                case BIGINT -> HashJoinTable.mix64(buf.longCols[kc][row]);
+                case DOUBLE -> {
+                    double d = buf.doubleCols[kc][row];
+                    yield HashJoinTable.mix64(d == 0.0 ? 0L : Double.doubleToRawLongBits(d));
+                }
+                case BOOLEAN -> buf.boolCols[kc][row];
+                case VARCHAR -> StringColumnVector.hashBytes(
+                        buf.strBytes[kc], buf.strOffsets[kc][row], buf.strLengths[kc][row]);
+            };
+            h = HashJoinTable.mix64(h ^ kh);
+        }
+        return h;
+    }
+
+    private void activateExternalSpill() {
+        if (!externalSpillActive) {
+            synchronized (this) {
+                if (!externalSpillActive) {
+                    this.buildSpill = SpillManager.createPartitioned(
+                            GRACE_PARTS, buildTypes, execCtx, "duckdbj_spill_join_build_");
+                    this.externalSpillActive = true;
+                }
+            }
+        }
+    }
+
+    @Override
+    public synchronized void closeOnAbort() {
+        localBuffers.clear();
+        workerPartBuffers.clear();
+        SpillManager.PartitionedSpillFile sf = buildSpill;
+        if (sf != null) {
+            buildSpill = null;
+            sf.close();
+        }
+    }
+
+    private void scatterBufferToSpill(ColumnarBuffer src, ColumnarBuffer[] partBufs) {
+        int n = src.rowCount;
+        if (n == 0) return;
+        for (int r = 0; r < n; r++) {
+            if (anyBufKeyNull(src, r, buildKeyCols)) continue;
+            int p = ((int) hashJoinBufRow(src, r, buildKeyCols, buildTypes)) >>> GRACE_SHIFT;
+            ColumnarBuffer pb = partBufs[p];
+            if (pb == null) {
+                pb = new ColumnarBuffer(buildTypes, GRACE_FLUSH_ROWS, false);
+                partBufs[p] = pb;
+            }
+            pb.appendRowFrom(src, r);
+            if (pb.rowCount >= GRACE_FLUSH_ROWS) {
+                buildSpill.appendPartition(p, pb);
+                pb.clear();
+            }
+        }
+    }
+
+    @Override
+    public LocalSinkState createLocalState(ExecutionContext ctx) {
+        this.execCtx = ctx;
+        this.spillBudgetBytes = ctx.operatorSpillThresholdBytes();
+        return new LocalState();
+    }
+
+    private final class LocalState implements LocalSinkState {
+        ColumnarBuffer buf = new ColumnarBuffer(buildTypes, 1024);
+        long lastReportedBytes = 0L;
+        ColumnarBuffer[] partBuffers;
+        int[] rowParts;
+        int[] sortedIdx;
+        final int[] partCounts = new int[GRACE_PARTS];
+        final int[] partOffsets = new int[GRACE_PARTS];
+        final int[] writePos = new int[GRACE_PARTS];
+
+        private void ensurePartBuffers() {
+            if (partBuffers == null) {
+                partBuffers = new ColumnarBuffer[GRACE_PARTS];
+                rowParts = new int[2048];
+                sortedIdx = new int[2048];
+            }
+        }
+
+        private void drainLocalBufToParts() {
+            if (buf != null && buf.rowCount > 0) {
+                ensurePartBuffers();
+                scatterBufferToSpill(buf, partBuffers);
+                buf.clear();
+                buf = null;
+                lastReportedBytes = 0L;
+            } else {
+                buf = null;
+            }
+        }
+
         @Override
         public void sink(DataChunk chunk) {
-            buf.appendChunk(chunk);
+            int n = chunk.size();
+            if (n == 0) return;
+
+            if (!externalSpillActive) {
+                buf.appendChunk(chunk);
+                long est = buf.estimatedBytes() + (long) buf.rowCount * 16L;
+                long delta = est - lastReportedBytes;
+                if (delta > 0) {
+                    lastReportedBytes = est;
+                    if (approxBuildBytes.addAndGet(delta) >= spillBudgetBytes) {
+                        activateExternalSpill();
+                        drainLocalBufToParts();
+                    }
+                }
+                return;
+            }
+
+            ensurePartBuffers();
+            drainLocalBufToParts();
+            if (rowParts.length < n) {
+                rowParts = new int[Math.max(n, rowParts.length * 2)];
+                sortedIdx = new int[rowParts.length];
+            }
+            Arrays.fill(partCounts, 0);
+            SelectionVector sel = chunk.sel;
+            int[] idx = sel != null ? sel.indices : null;
+            boolean anyValid = false;
+            for (int i = 0; i < n; i++) {
+                int r = idx != null ? idx[i] : i;
+                if (anyKeyNull(chunk, r, buildKeyCols)) {
+                    rowParts[i] = -1;
+                    continue;
+                }
+                int p = ((int) hashJoinRow(chunk, r, buildKeyCols, buildTypes)) >>> GRACE_SHIFT;
+                rowParts[i] = p;
+                partCounts[p]++;
+                anyValid = true;
+            }
+            if (!anyValid) return;
+
+            int pos = 0;
+            for (int p = 0; p < GRACE_PARTS; p++) {
+                partOffsets[p] = pos;
+                writePos[p] = pos;
+                pos += partCounts[p];
+            }
+            for (int i = 0; i < n; i++) {
+                int p = rowParts[i];
+                if (p >= 0) {
+                    sortedIdx[writePos[p]++] = idx != null ? idx[i] : i;
+                }
+            }
+            for (int p = 0; p < GRACE_PARTS; p++) {
+                int cnt = partCounts[p];
+                if (cnt == 0) continue;
+                ColumnarBuffer pb = partBuffers[p];
+                if (pb == null) {
+                    pb = new ColumnarBuffer(buildTypes, GRACE_FLUSH_ROWS, false);
+                    partBuffers[p] = pb;
+                }
+                pb.appendRows(chunk, sortedIdx, partOffsets[p], cnt);
+                if (pb.rowCount >= GRACE_FLUSH_ROWS) {
+                    buildSpill.appendPartition(p, pb);
+                    pb.clear();
+                }
+            }
         }
     }
 
     @Override
     public synchronized void combine(LocalSinkState local) {
-        ColumnarBuffer buf = ((LocalState) local).buf;
-        if (buf.rowCount > 0) {
-            localBuffers.add(buf);
+        LocalState ls = (LocalState) local;
+        if (ls.buf != null && ls.buf.rowCount > 0) {
+            localBuffers.add(ls.buf);
+        }
+        if (ls.partBuffers != null) {
+            workerPartBuffers.add(ls.partBuffers);
         }
     }
 
     @Override
     public void finalizeSink(ExecutionContext ctx) {
+        if (externalSpillActive) {
+            ColumnarBuffer[] flushBufs = new ColumnarBuffer[GRACE_PARTS];
+            for (int i = 0; i < localBuffers.size(); i++) {
+                scatterBufferToSpill(localBuffers.get(i), flushBufs);
+            }
+            localBuffers.clear();
+            for (int p = 0; p < GRACE_PARTS; p++) {
+                if (flushBufs[p] != null && flushBufs[p].rowCount > 0) {
+                    buildSpill.appendPartition(p, flushBufs[p]);
+                    flushBufs[p].clear();
+                }
+            }
+            for (int i = 0; i < workerPartBuffers.size(); i++) {
+                ColumnarBuffer[] pbs = workerPartBuffers.get(i);
+                for (int p = 0; p < GRACE_PARTS; p++) {
+                    if (pbs[p] != null && pbs[p].rowCount > 0) {
+                        buildSpill.appendPartition(p, pbs[p]);
+                        pbs[p].clear();
+                    }
+                    pbs[p] = null;
+                }
+            }
+            workerPartBuffers.clear();
+            this.spilled = true;
+            return;
+        }
         ColumnarBuffer merged;
         if (localBuffers.isEmpty()) {
             merged = new ColumnarBuffer(buildTypes, 0);

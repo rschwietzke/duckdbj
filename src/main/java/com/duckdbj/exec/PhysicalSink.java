@@ -12,4 +12,6 @@ public interface PhysicalSink {
     void combine(LocalSinkState local);
 
     void finalizeSink(ExecutionContext ctx);
+
+    default void closeOnAbort() {}
 }

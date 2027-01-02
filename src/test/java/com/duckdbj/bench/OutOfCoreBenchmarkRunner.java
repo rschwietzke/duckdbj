@@ -38,7 +38,14 @@ public final class OutOfCoreBenchmarkRunner {
             new TpchQueries.NamedQuery("OOC_SORT_50K",
                     "SELECT l_orderkey, l_partkey, l_extendedprice, l_shipdate "
                             + "FROM lineitem WHERE l_shipdate >= DATE '1997-01-01' "
-                            + "ORDER BY l_extendedprice DESC, l_orderkey ASC, l_partkey ASC LIMIT 50000")
+                            + "ORDER BY l_extendedprice DESC, l_orderkey ASC, l_partkey ASC LIMIT 50000"),
+            new TpchQueries.NamedQuery("OOC_SORT_SPILL",
+                    "SELECT l_orderkey, l_partkey, l_linenumber, l_extendedprice, l_discount, l_shipdate "
+                            + "FROM lineitem WHERE l_shipdate >= DATE '1995-01-01' "
+                            + "ORDER BY l_extendedprice DESC, l_orderkey ASC, l_linenumber ASC LIMIT 120000"),
+            new TpchQueries.NamedQuery("OOC_JOIN_LARGE",
+                    "SELECT COUNT(o_comment) AS cnt, SUM(o_totalprice) AS tot, SUM(l_extendedprice) AS rev "
+                            + "FROM orders, lineitem WHERE o_orderkey = l_orderkey")
     );
 
     private record GcSnap(long count, long timeMs) {
@@ -108,6 +115,8 @@ public final class OutOfCoreBenchmarkRunner {
                     List<Object[]> expected = runDuckDbRows(dSt, nq.sql());
                     QueryResult checkRes = jdb.query(nq.sql());
                     checkMatch(nq.name(), expected, checkRes);
+                    expected = null;
+                    checkRes = null;
 
                     double[] jTimes = new double[MEASURE_ITERS];
                     double[] dTimes = new double[MEASURE_ITERS];

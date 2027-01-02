@@ -9,4 +9,6 @@ public interface PhysicalSource {
     void scanMorsel(int morselId, Object localState, ExecutionContext ctx, PhysicalOperator.Consumer next);
 
     Object createLocalState(ExecutionContext ctx);
+
+    default void close() {}
 }
