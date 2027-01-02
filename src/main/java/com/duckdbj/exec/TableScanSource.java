@@ -5,23 +5,79 @@ import com.duckdbj.storage.ColumnSegment;
 import com.duckdbj.storage.RowGroup;
 import com.duckdbj.storage.Table;
 import com.duckdbj.storage.ZoneMap;
+import com.duckdbj.storage.disk.SegmentBufferPool;
 import com.duckdbj.types.DataType;
 import com.duckdbj.vector.DataChunk;
+import com.duckdbj.vector.IntColumnVector;
+import com.duckdbj.vector.LongColumnVector;
 import com.duckdbj.vector.SelectionVector;
 import com.duckdbj.vector.SimdKernels;
 import com.duckdbj.vector.VectorConstants;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 
 /**
  * Morsel-driven columnar table scan with RowGroup ZoneMap pruning,
  * all-match filter bypassing, late materialization, lazy disk-block decoding,
- * and dictionary-code predicate pushdown.
+ * dynamic semi-join bitset/Bloom filter pushdown, and dictionary-code predicate pushdown.
  */
 public final class TableScanSource implements PhysicalSource {
+    public static final class DynamicJoinFilter {
+        public enum Kind { DIRECT_BITSET, INT_BLOOM, LONG_BLOOM, PACKED_TWO_INT_BLOOM }
+
+        final int projCol;
+        final int projCol2;
+        final Kind kind;
+        final int minInt;
+        final int maxInt;
+        final long minLong;
+        final long maxLong;
+        final long[] bits;
+        final int bloomMask;
+        final double estSelectivity;
+
+        private DynamicJoinFilter(int projCol, int projCol2, Kind kind, int minInt, int maxInt,
+                                  long minLong, long maxLong, long[] bits, int bloomMask,
+                                  double estSelectivity) {
+            this.projCol = projCol;
+            this.projCol2 = projCol2;
+            this.kind = kind;
+            this.minInt = minInt;
+            this.maxInt = maxInt;
+            this.minLong = minLong;
+            this.maxLong = maxLong;
+            this.bits = bits;
+            this.bloomMask = bloomMask;
+            this.estSelectivity = estSelectivity;
+        }
+
+        public static DynamicJoinFilter forDirectBitset(int projCol, int minInt, int maxInt,
+                                                        long[] bits, double estSelectivity) {
+            return new DynamicJoinFilter(projCol, -1, Kind.DIRECT_BITSET, minInt, maxInt, 0L, 0L, bits, 0, estSelectivity);
+        }
+
+        public static DynamicJoinFilter forIntBloom(int projCol, int minInt, int maxInt,
+                                                    long[] bloom, int bloomMask, double estSelectivity) {
+            return new DynamicJoinFilter(projCol, -1, Kind.INT_BLOOM, minInt, maxInt, 0L, 0L, bloom, bloomMask, estSelectivity);
+        }
+
+        public static DynamicJoinFilter forLongBloom(int projCol, long minLong, long maxLong,
+                                                     long[] bloom, int bloomMask, double estSelectivity) {
+            return new DynamicJoinFilter(projCol, -1, Kind.LONG_BLOOM, 0, 0, minLong, maxLong, bloom, bloomMask, estSelectivity);
+        }
+
+        public static DynamicJoinFilter forPackedTwoIntBloom(int projCol0, int projCol1,
+                                                             long[] bloom, int bloomMask, double estSelectivity) {
+            return new DynamicJoinFilter(projCol0, projCol1, Kind.PACKED_TWO_INT_BLOOM, 0, 0, 0L, 0L, bloom, bloomMask, estSelectivity);
+        }
+    }
+
     private final Table table;
     private final int[] projectedCols;
     private final DataType[] outputTypes;
     private List<BoundExpr> filters;
+    private final List<DynamicJoinFilter> dynamicFilters = new ArrayList<>();
     private int[] filterColIndices;
     private boolean[] bypassPool; // non-null when disk-backed; true -> stream via DecodeScratch on pool miss
 
@@ -34,6 +90,14 @@ public final class TableScanSource implements PhysicalSource {
 
     public DataType[] outputTypes() {
         return outputTypes;
+    }
+
+    public boolean isDiskBacked() {
+        return table.rowGroupCount() > 0 && table.rowGroups().get(0).isDiskBacked();
+    }
+
+    public int dynamicJoinFilterCount() {
+        return dynamicFilters.size();
     }
 
     public boolean shouldPushDynamicIntRange(int projCol, int lo, int hi) {
@@ -80,17 +144,92 @@ public final class TableScanSource implements PhysicalSource {
         return keptSpan <= fullSpan * 0.90;
     }
 
+    public double estimateDynamicIntSelectivity(int projCol, int lo, int hi, int validKeys) {
+        int tableCol = projectedCols[projCol];
+        int gMin = Integer.MAX_VALUE;
+        int gMax = Integer.MIN_VALUE;
+        for (RowGroup rg : table.rowGroups()) {
+            ZoneMap zm = rg.zoneMaps[tableCol];
+            if (zm.validCount == 0) continue;
+            if (zm.minInt < gMin) gMin = zm.minInt;
+            if (zm.maxInt > gMax) gMax = zm.maxInt;
+        }
+        if (gMin > gMax || lo > gMax || hi < gMin) {
+            return 0.0;
+        }
+        double fullSpan = (double) gMax - (double) gMin + 1.0;
+        if (fullSpan <= 0.0) {
+            return 1.0;
+        }
+        return Math.min(1.0, (double) validKeys / fullSpan);
+    }
+
+    public double estimateDynamicLongSelectivity(int projCol, long lo, long hi, int validKeys) {
+        int tableCol = projectedCols[projCol];
+        long gMin = Long.MAX_VALUE;
+        long gMax = Long.MIN_VALUE;
+        for (RowGroup rg : table.rowGroups()) {
+            ZoneMap zm = rg.zoneMaps[tableCol];
+            if (zm.validCount == 0) continue;
+            if (zm.minLong < gMin) gMin = zm.minLong;
+            if (zm.maxLong > gMax) gMax = zm.maxLong;
+        }
+        if (gMin > gMax || lo > gMax || hi < gMin) {
+            return 0.0;
+        }
+        double fullSpan = (double) gMax - (double) gMin + 1.0;
+        if (fullSpan <= 0.0) {
+            return 1.0;
+        }
+        return Math.min(1.0, (double) validKeys / fullSpan);
+    }
+
+    public double estimateDynamicTwoIntSelectivity(int projCol0, int projCol1, int validKeys) {
+        int tc0 = projectedCols[projCol0];
+        int tc1 = projectedCols[projCol1];
+        int min0 = Integer.MAX_VALUE, max0 = Integer.MIN_VALUE;
+        int min1 = Integer.MAX_VALUE, max1 = Integer.MIN_VALUE;
+        for (RowGroup rg : table.rowGroups()) {
+            ZoneMap zm0 = rg.zoneMaps[tc0];
+            if (zm0.validCount > 0) {
+                if (zm0.minInt < min0) min0 = zm0.minInt;
+                if (zm0.maxInt > max0) max0 = zm0.maxInt;
+            }
+            ZoneMap zm1 = rg.zoneMaps[tc1];
+            if (zm1.validCount > 0) {
+                if (zm1.minInt < min1) min1 = zm1.minInt;
+                if (zm1.maxInt > max1) max1 = zm1.maxInt;
+            }
+        }
+        if (min0 > max0 || min1 > max1) {
+            return 0.0;
+        }
+        double span0 = (double) max0 - (double) min0 + 1.0;
+        double span1 = (double) max1 - (double) min1 + 1.0;
+        return Math.min(1.0, (double) validKeys / Math.max(1.0, span0 * span1));
+    }
+
     public void addDynamicFilter(BoundExpr dynamicFilter) {
-        List<BoundExpr> merged = new java.util.ArrayList<>(this.filters.size() + 1);
+        List<BoundExpr> merged = new ArrayList<>(this.filters.size() + 1);
         merged.addAll(this.filters);
         merged.add(dynamicFilter);
         rebuildFilters(merged);
+    }
+
+    public void addDynamicJoinFilter(DynamicJoinFilter df) {
+        dynamicFilters.add(df);
+        dynamicFilters.sort(Comparator.comparingDouble(f -> f.estSelectivity));
+        rebuildFilters(this.filters);
     }
 
     private void rebuildFilters(List<BoundExpr> rawFilters) {
         this.filters = optimizeFilters(rawFilters);
         java.util.BitSet bs = new java.util.BitSet();
         for (BoundExpr f : this.filters) f.collectColumns(bs);
+        for (DynamicJoinFilter df : this.dynamicFilters) {
+            bs.set(df.projCol);
+            if (df.projCol2 >= 0) bs.set(df.projCol2);
+        }
         this.filterColIndices = new int[bs.cardinality()];
         int k = 0;
         for (int c = bs.nextSetBit(0); c >= 0; c = bs.nextSetBit(c + 1)) {
@@ -135,6 +274,14 @@ public final class TableScanSource implements PhysicalSource {
                 if (checkRowGroupZoneMap(f, rg) == -1) {
                     pruned = true;
                     break;
+                }
+            }
+            if (!pruned) {
+                for (DynamicJoinFilter df : dynamicFilters) {
+                    if (checkDynamicFilterZoneMap(df, rg) == -1) {
+                        pruned = true;
+                        break;
+                    }
                 }
             }
             if (!pruned) {
@@ -266,17 +413,20 @@ public final class TableScanSource implements PhysicalSource {
         final SelectionVector sel = new SelectionVector(VectorConstants.STANDARD_VECTOR_SIZE);
         final ColumnSegment.DecodeScratch[] decodeScratch;
         final boolean[] bypassPool;
+        final SegmentBufferPool.Entry[] pinned;
 
         ScanState(DataType[] types, boolean[] bypassPool) {
             this.chunk = DataChunk.allocate(types, VectorConstants.STANDARD_VECTOR_SIZE);
             this.decodeScratch = new ColumnSegment.DecodeScratch[types.length];
             this.bypassPool = bypassPool;
+            this.pinned = new SegmentBufferPool.Entry[types.length];
         }
 
-        ColumnSegment.DecodeScratch scratchFor(int projIdx) {
-            if (bypassPool == null || !bypassPool[projIdx]) {
-                return null;
-            }
+        boolean isBypass(int projIdx) {
+            return bypassPool != null && bypassPool[projIdx];
+        }
+
+        ColumnSegment.DecodeScratch alwaysScratchFor(int projIdx) {
             ColumnSegment.DecodeScratch s = decodeScratch[projIdx];
             if (s == null) {
                 s = new ColumnSegment.DecodeScratch();
@@ -308,106 +458,75 @@ public final class TableScanSource implements PhysicalSource {
                 allFiltersGuaranteed = false;
             }
         }
+        for (DynamicJoinFilter df : dynamicFilters) {
+            if (checkDynamicFilterZoneMap(df, rg) == -1) {
+                return;
+            }
+        }
 
         ScanState st = (ScanState) localState;
         DataChunk chunk = st.chunk;
         boolean simd = ctx.isSimdEnabled();
+        SegmentBufferPool pool = rg.bufferPool();
+        SegmentBufferPool.Entry[] pinned = st.pinned;
 
         // Lazy segment array: only decode filter columns first; decode payload columns ONLY if rows survive!
         ColumnSegment[] segs = new ColumnSegment[projectedCols.length];
+        boolean noRowFilters = (allFiltersGuaranteed || filters.isEmpty()) && dynamicFilters.isEmpty();
 
-        if (allFiltersGuaranteed || filters.isEmpty()) {
-            for (int c = 0; c < projectedCols.length; c++) {
-                segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
+        try {
+            if (noRowFilters) {
+                for (int c = 0; c < projectedCols.length; c++) {
+                    segs[c] = rg.pinColumn(projectedCols[c], st.isBypass(c) ? st.alwaysScratchFor(c) : null, st.isBypass(c), simd, pinned, c);
+                }
+            } else {
+                for (int fc : filterColIndices) {
+                    segs[fc] = rg.pinColumn(projectedCols[fc], st.isBypass(fc) ? st.alwaysScratchFor(fc) : null, st.isBypass(fc), simd, pinned, fc);
+                }
             }
-        } else {
-            for (int fc : filterColIndices) {
-                segs[fc] = rg.getColumn(projectedCols[fc], st.scratchFor(fc), simd);
-            }
-        }
 
-        // Pre-resolve dictionary codes for string equality and LIKE filters on this RowGroup!
-        int[] resolvedDictCodes = null;
-        boolean[][] resolvedLikeDict = null;
-        boolean[] filterAllMatched = null;
-        if (!allFiltersGuaranteed && !filters.isEmpty()) {
-            int fCount = filters.size();
-            resolvedDictCodes = new int[fCount];
-            java.util.Arrays.fill(resolvedDictCodes, -2);
-            for (int fi = 0; fi < fCount; fi++) {
-                BoundExpr f = filters.get(fi);
-                if (f instanceof BoundExpr.Binary b && (b.op().equals("=") || b.op().equals("<>"))
-                        && b.left() instanceof BoundExpr.ColRef cr && b.right() instanceof BoundExpr.Const c
-                        && cr.type() == DataType.VARCHAR && !c.isNull()) {
-                    ColumnSegment seg = segs[cr.index()];
-                    if (seg.isDictionaryEncoded) {
-                        int code = seg.findDictCode(c.stringBytes());
-                        if (code == -1 && b.op().equals("=")) {
-                            return; // Value doesn't exist in this RowGroup! (payload columns never decoded!)
-                        }
-                        if (code == -1 && b.op().equals("<>") && seg.nullBits == null) {
-                            if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
-                            filterAllMatched[fi] = true;
-                        }
-                        resolvedDictCodes[fi] = code;
-                    }
-                } else if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
-                    ColumnSegment seg = segs[cr.index()];
-                    if (seg.isDictionaryEncoded) {
-                        byte[][] dict = seg.dictBytes;
-                        int ds = dict.length;
-                        boolean[] match = new boolean[ds];
-                        int matchCnt = 0;
-                        for (int d = 0; d < ds; d++) {
-                            if (ExprEvaluator.evalLikeBytes(dict[d], lk)) {
-                                match[d] = true;
-                                matchCnt++;
+            // Pre-resolve dictionary codes for string equality and LIKE filters on this RowGroup!
+            int[] resolvedDictCodes = null;
+            boolean[][] resolvedLikeDict = null;
+            boolean[] filterAllMatched = null;
+            if (!allFiltersGuaranteed && !filters.isEmpty()) {
+                int fCount = filters.size();
+                resolvedDictCodes = new int[fCount];
+                java.util.Arrays.fill(resolvedDictCodes, -2);
+                for (int fi = 0; fi < fCount; fi++) {
+                    BoundExpr f = filters.get(fi);
+                    if (f instanceof BoundExpr.Binary b && (b.op().equals("=") || b.op().equals("<>"))
+                            && b.left() instanceof BoundExpr.ColRef cr && b.right() instanceof BoundExpr.Const c
+                            && cr.type() == DataType.VARCHAR && !c.isNull()) {
+                        ColumnSegment seg = segs[cr.index()];
+                        if (seg.isDictionaryEncoded) {
+                            int code = seg.findDictCode(c.stringBytes());
+                            if (code == -1 && b.op().equals("=")) {
+                                return; // Value doesn't exist in this RowGroup! (payload columns never decoded!)
                             }
-                        }
-                        if (matchCnt == 0) {
-                            return; // Zero dictionary entries match LIKE in this RowGroup!
-                        }
-                        if (matchCnt == ds && seg.nullBits == null) {
-                            if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
-                            filterAllMatched[fi] = true;
-                        } else {
-                            if (resolvedLikeDict == null) resolvedLikeDict = new boolean[fCount][];
-                            resolvedLikeDict[fi] = match;
-                        }
-                    }
-                } else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef cr
-                        && cr.type() == DataType.VARCHAR && !il.values().isEmpty()) {
-                    ColumnSegment seg = segs[cr.index()];
-                    if (seg.isDictionaryEncoded) {
-                        boolean allNonNullConsts = true;
-                        for (BoundExpr v : il.values()) {
-                            if (!(v instanceof BoundExpr.Const c) || c.isNull()) {
-                                allNonNullConsts = false;
-                                break;
+                            if (code == -1 && b.op().equals("<>") && !seg.hasNulls()) {
+                                if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
+                                filterAllMatched[fi] = true;
                             }
+                            resolvedDictCodes[fi] = code;
                         }
-                        if (allNonNullConsts) {
+                    } else if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef cr) {
+                        ColumnSegment seg = segs[cr.index()];
+                        if (seg.isDictionaryEncoded) {
                             byte[][] dict = seg.dictBytes;
                             int ds = dict.length;
                             boolean[] match = new boolean[ds];
-                            if (il.negated()) {
-                                java.util.Arrays.fill(match, true);
-                            }
-                            for (BoundExpr v : il.values()) {
-                                BoundExpr.Const c = (BoundExpr.Const) v;
-                                int code = seg.findDictCode(c.stringBytes());
-                                if (code >= 0) {
-                                    match[code] = !il.negated();
-                                }
-                            }
                             int matchCnt = 0;
                             for (int d = 0; d < ds; d++) {
-                                if (match[d]) matchCnt++;
+                                if (ExprEvaluator.evalLikeBytes(dict[d], lk)) {
+                                    match[d] = true;
+                                    matchCnt++;
+                                }
                             }
                             if (matchCnt == 0) {
-                                return; // Zero dictionary entries match IN/NOT IN in this RowGroup!
+                                return; // Zero dictionary entries match LIKE in this RowGroup!
                             }
-                            if (matchCnt == ds && seg.nullBits == null) {
+                            if (matchCnt == ds && !seg.hasNulls()) {
                                 if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
                                 filterAllMatched[fi] = true;
                             } else {
@@ -415,211 +534,549 @@ public final class TableScanSource implements PhysicalSource {
                                 resolvedLikeDict[fi] = match;
                             }
                         }
-                    }
-                }
-            }
-            if (filterAllMatched != null) {
-                boolean allOk = true;
-                for (int fi = 0; fi < fCount; fi++) {
-                    if (!filterAllMatched[fi] && checkRowGroupZoneMap(filters.get(fi), rg) != 1) {
-                        allOk = false;
-                        break;
-                    }
-                }
-                if (allOk) {
-                    allFiltersGuaranteed = true;
-                    for (int c = 0; c < projectedCols.length; c++) {
-                        if (segs[c] == null) {
-                            segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
-                        }
-                    }
-                }
-            }
-        }
-
-        boolean payloadLoaded = allFiltersGuaranteed || filters.isEmpty();
-
-        // 2. Scan RowGroup in 2048-row chunks
-        for (int offset = 0; offset < rgRows; offset += VectorConstants.STANDARD_VECTOR_SIZE) {
-            int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, rgRows - offset);
-            chunk.reset();
-            chunk.count = len;
-
-            if (allFiltersGuaranteed || filters.isEmpty()) {
-                for (int c = 0; c < projectedCols.length; c++) {
-                    segs[c].readSlice(offset, len, chunk.vectors[c]);
-                }
-                next.accept(chunk);
-            } else {
-                SelectionVector sel = st.sel;
-                sel.reset();
-                for (int fc : filterColIndices) {
-                    segs[fc].readSlice(offset, len, chunk.vectors[fc]);
-                }
-
-                int remaining = len;
-                for (int fi = 0; fi < filters.size(); fi++) {
-                    if (filterAllMatched != null && filterAllMatched[fi]) {
-                        continue;
-                    }
-                    BoundExpr f = filters.get(fi);
-                    int dictCode = resolvedDictCodes[fi];
-                    if (dictCode >= -1 && f instanceof BoundExpr.Binary b
-                            && b.left() instanceof BoundExpr.ColRef cr) {
+                    } else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef cr
+                            && cr.type() == DataType.VARCHAR && !il.values().isEmpty()) {
                         ColumnSegment seg = segs[cr.index()];
-                        int cmpOp = b.op().equals("=") ? 0 : 1;
-                        com.duckdbj.vector.StringColumnVector sv =
-                                (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
-                        int[] codes = sv.dictCodes;
-                        if (seg.nullBits == null) {
-                            if (dictCode == -1 && cmpOp == 1) {
-                                continue;
+                        if (seg.isDictionaryEncoded) {
+                            boolean allNonNullConsts = true;
+                            for (BoundExpr v : il.values()) {
+                                if (!(v instanceof BoundExpr.Const c) || c.isNull()) {
+                                    allNonNullConsts = false;
+                                    break;
+                                }
                             }
-                            int out;
-                            if (chunk.sel == null) {
-                                out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, sel.indices, simd);
-                                remaining = out;
-                                if (remaining == 0) break;
-                                if (out < len) {
-                                    sel.size = out;
-                                    chunk.sel = sel;
+                            if (allNonNullConsts) {
+                                byte[][] dict = seg.dictBytes;
+                                int ds = dict.length;
+                                boolean[] match = new boolean[ds];
+                                if (il.negated()) {
+                                    java.util.Arrays.fill(match, true);
                                 }
-                            } else {
-                                int[] inIdx = chunk.sel.indices;
-                                int cnt = chunk.sel.size;
-                                int[] outIdx = sel.indices;
-                                out = 0;
-                                if (cmpOp == 0) {
-                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
-                                } else {
-                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
-                                }
-                                remaining = out;
-                                if (remaining == 0) break;
-                                sel.size = out;
-                                chunk.sel = sel;
-                            }
-                            continue;
-                        } else {
-                            // Nullable dictionary column: NULL never satisfies '=' or '<>'
-                            int[] outIdx = sel.indices;
-                            int out = 0;
-                            if (chunk.sel == null) {
-                                if (sv.validity.allValid) {
-                                    if (dictCode == -1 && cmpOp == 1) continue;
-                                    out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, outIdx, simd);
-                                } else if (dictCode == -1 && cmpOp == 1) {
-                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i)) outIdx[out++] = i; }
-                                } else if (cmpOp == 0) {
-                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] == dictCode) outIdx[out++] = i; }
-                                } else {
-                                    for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] != dictCode) outIdx[out++] = i; }
-                                }
-                                remaining = out;
-                                if (remaining == 0) break;
-                                if (out < len) {
-                                    sel.size = out;
-                                    chunk.sel = sel;
-                                }
-                            } else {
-                                int[] inIdx = chunk.sel.indices;
-                                int cnt = chunk.sel.size;
-                                if (sv.validity.allValid) {
-                                    if (dictCode == -1 && cmpOp == 1) continue;
-                                    if (cmpOp == 0) {
-                                        for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
-                                    } else {
-                                        for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
+                                for (BoundExpr v : il.values()) {
+                                    BoundExpr.Const c = (BoundExpr.Const) v;
+                                    int code = seg.findDictCode(c.stringBytes());
+                                    if (code >= 0) {
+                                        match[code] = !il.negated();
                                     }
-                                } else if (dictCode == -1 && cmpOp == 1) {
-                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r)) outIdx[out++] = r; }
-                                } else if (cmpOp == 0) {
-                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] == dictCode) outIdx[out++] = r; }
+                                }
+                                int matchCnt = 0;
+                                for (int d = 0; d < ds; d++) {
+                                    if (match[d]) matchCnt++;
+                                }
+                                if (matchCnt == 0) {
+                                    return; // Zero dictionary entries match IN/NOT IN in this RowGroup!
+                                }
+                                if (matchCnt == ds && !seg.hasNulls()) {
+                                    if (filterAllMatched == null) filterAllMatched = new boolean[fCount];
+                                    filterAllMatched[fi] = true;
                                 } else {
-                                    for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] != dictCode) outIdx[out++] = r; }
+                                    if (resolvedLikeDict == null) resolvedLikeDict = new boolean[fCount][];
+                                    resolvedLikeDict[fi] = match;
                                 }
-                                remaining = out;
-                                if (remaining == 0) break;
-                                sel.size = out;
-                                chunk.sel = sel;
                             }
-                            continue;
                         }
                     }
-                    if (resolvedLikeDict != null && resolvedLikeDict[fi] != null) {
-                        BoundExpr.ColRef cr = null;
-                        if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef lcr) cr = lcr;
-                        else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef icr) cr = icr;
-                        if (cr != null) {
-                        boolean[] match = resolvedLikeDict[fi];
-                        com.duckdbj.vector.StringColumnVector sv =
-                                (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
-                        int[] codes = sv.dictCodes;
-                        int[] outIdx = sel.indices;
-                        int out = 0;
-                        if (chunk.sel == null) {
-                            if (sv.validity.allValid) {
-                                for (int i = 0; i < len; i++) {
-                                    if (match[codes[i]]) outIdx[out++] = i;
-                                }
-                            } else {
-                                for (int i = 0; i < len; i++) {
-                                    if (sv.validity.isValid(i) && match[codes[i]]) outIdx[out++] = i;
-                                }
-                            }
-                            remaining = out;
-                            if (remaining == 0) break;
-                            if (out < len) {
-                                sel.size = out;
-                                chunk.sel = sel;
-                            }
-                        } else {
-                            int[] inIdx = chunk.sel.indices;
-                            int cnt = chunk.sel.size;
-                            if (sv.validity.allValid) {
-                                for (int i = 0; i < cnt; i++) {
-                                    int r = inIdx[i];
-                                    if (match[codes[r]]) outIdx[out++] = r;
-                                }
-                            } else {
-                                for (int i = 0; i < cnt; i++) {
-                                    int r = inIdx[i];
-                                    if (sv.validity.isValid(r) && match[codes[r]]) outIdx[out++] = r;
-                                }
-                            }
-                            remaining = out;
-                            if (remaining == 0) break;
-                            sel.size = out;
-                            chunk.sel = sel;
-                        }
-                        continue;
+                }
+                if (filterAllMatched != null) {
+                    boolean allOk = true;
+                    for (int fi = 0; fi < fCount; fi++) {
+                        if (!filterAllMatched[fi] && checkRowGroupZoneMap(filters.get(fi), rg) != 1) {
+                            allOk = false;
+                            break;
                         }
                     }
-                    remaining = ExprEvaluator.applyFilter(f, chunk, sel, simd);
-                    if (remaining == 0) break;
+                    if (allOk) {
+                        allFiltersGuaranteed = true;
+                        noRowFilters = dynamicFilters.isEmpty();
+                        if (noRowFilters) {
+                            for (int c = 0; c < projectedCols.length; c++) {
+                                if (segs[c] == null) {
+                                    segs[c] = rg.pinColumn(projectedCols[c], st.isBypass(c) ? st.alwaysScratchFor(c) : null, st.isBypass(c), simd, pinned, c);
+                                }
+                            }
+                        }
+                    }
                 }
-                if (remaining == 0) {
-                    continue;
-                }
+            }
 
-                // Lazily decode non-filter payload columns once at least 1 chunk matches
-                if (!payloadLoaded) {
+            boolean payloadLoaded = noRowFilters;
+
+            // 2. Scan RowGroup in 2048-row chunks
+            for (int offset = 0; offset < rgRows; offset += VectorConstants.STANDARD_VECTOR_SIZE) {
+                int len = Math.min(VectorConstants.STANDARD_VECTOR_SIZE, rgRows - offset);
+                chunk.reset();
+                chunk.count = len;
+
+                if (noRowFilters) {
                     for (int c = 0; c < projectedCols.length; c++) {
-                        if (segs[c] == null) {
-                            segs[c] = rg.getColumn(projectedCols[c], st.scratchFor(c), simd);
-                        }
-                    }
-                    payloadLoaded = true;
-                }
-
-                for (int c = 0; c < projectedCols.length; c++) {
-                    if (!isFilterCol(c)) {
                         segs[c].readSlice(offset, len, chunk.vectors[c]);
                     }
+                    next.accept(chunk);
+                } else {
+                    SelectionVector sel = st.sel;
+                    sel.reset();
+                    for (int fc : filterColIndices) {
+                        segs[fc].readSlice(offset, len, chunk.vectors[fc]);
+                    }
+
+                    int remaining = len;
+                    if (!allFiltersGuaranteed && !filters.isEmpty()) {
+                        for (int fi = 0; fi < filters.size(); fi++) {
+                            if (filterAllMatched != null && filterAllMatched[fi]) {
+                                continue;
+                            }
+                            BoundExpr f = filters.get(fi);
+                            int dictCode = resolvedDictCodes[fi];
+                            if (dictCode >= -1 && f instanceof BoundExpr.Binary b
+                                    && b.left() instanceof BoundExpr.ColRef cr) {
+                                ColumnSegment seg = segs[cr.index()];
+                                int cmpOp = b.op().equals("=") ? 0 : 1;
+                                com.duckdbj.vector.StringColumnVector sv =
+                                        (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
+                                int[] codes = sv.dictCodes;
+                                if (!seg.hasNulls()) {
+                                    if (dictCode == -1 && cmpOp == 1) {
+                                        continue;
+                                    }
+                                    int out;
+                                    if (chunk.sel == null) {
+                                        out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, sel.indices, simd);
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        if (out < len) {
+                                            sel.size = out;
+                                            chunk.sel = sel;
+                                        }
+                                    } else {
+                                        int[] inIdx = chunk.sel.indices;
+                                        int cnt = chunk.sel.size;
+                                        int[] outIdx = sel.indices;
+                                        out = 0;
+                                        if (cmpOp == 0) {
+                                            for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
+                                        } else {
+                                            for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
+                                        }
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        sel.size = out;
+                                        chunk.sel = sel;
+                                    }
+                                    continue;
+                                } else {
+                                    // Nullable dictionary column: NULL never satisfies '=' or '<>'
+                                    int[] outIdx = sel.indices;
+                                    int out = 0;
+                                    if (chunk.sel == null) {
+                                        if (sv.validity.allValid) {
+                                            if (dictCode == -1 && cmpOp == 1) continue;
+                                            out = SimdKernels.filterIntCmp(codes, len, dictCode, cmpOp, outIdx, simd);
+                                        } else if (dictCode == -1 && cmpOp == 1) {
+                                            for (int i = 0; i < len; i++) { if (sv.validity.isValid(i)) outIdx[out++] = i; }
+                                        } else if (cmpOp == 0) {
+                                            for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] == dictCode) outIdx[out++] = i; }
+                                        } else {
+                                            for (int i = 0; i < len; i++) { if (sv.validity.isValid(i) && codes[i] != dictCode) outIdx[out++] = i; }
+                                        }
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        if (out < len) {
+                                            sel.size = out;
+                                            chunk.sel = sel;
+                                        }
+                                    } else {
+                                        int[] inIdx = chunk.sel.indices;
+                                        int cnt = chunk.sel.size;
+                                        if (sv.validity.allValid) {
+                                            if (dictCode == -1 && cmpOp == 1) continue;
+                                            if (cmpOp == 0) {
+                                                for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] == dictCode) outIdx[out++] = r; }
+                                            } else {
+                                                for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (codes[r] != dictCode) outIdx[out++] = r; }
+                                            }
+                                        } else if (dictCode == -1 && cmpOp == 1) {
+                                            for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r)) outIdx[out++] = r; }
+                                        } else if (cmpOp == 0) {
+                                            for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] == dictCode) outIdx[out++] = r; }
+                                        } else {
+                                            for (int i = 0; i < cnt; i++) { int r = inIdx[i]; if (sv.validity.isValid(r) && codes[r] != dictCode) outIdx[out++] = r; }
+                                        }
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        sel.size = out;
+                                        chunk.sel = sel;
+                                    }
+                                    continue;
+                                }
+                            }
+                            if (resolvedLikeDict != null && resolvedLikeDict[fi] != null) {
+                                BoundExpr.ColRef cr = null;
+                                if (f instanceof BoundExpr.Like lk && lk.expr() instanceof BoundExpr.ColRef lcr) cr = lcr;
+                                else if (f instanceof BoundExpr.InList il && il.expr() instanceof BoundExpr.ColRef icr) cr = icr;
+                                if (cr != null) {
+                                    boolean[] match = resolvedLikeDict[fi];
+                                    com.duckdbj.vector.StringColumnVector sv =
+                                            (com.duckdbj.vector.StringColumnVector) chunk.vectors[cr.index()];
+                                    int[] codes = sv.dictCodes;
+                                    int[] outIdx = sel.indices;
+                                    int out = 0;
+                                    if (chunk.sel == null) {
+                                        if (sv.validity.allValid) {
+                                            for (int i = 0; i < len; i++) {
+                                                if (match[codes[i]]) outIdx[out++] = i;
+                                            }
+                                        } else {
+                                            for (int i = 0; i < len; i++) {
+                                                if (sv.validity.isValid(i) && match[codes[i]]) outIdx[out++] = i;
+                                            }
+                                        }
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        if (out < len) {
+                                            sel.size = out;
+                                            chunk.sel = sel;
+                                        }
+                                    } else {
+                                        int[] inIdx = chunk.sel.indices;
+                                        int cnt = chunk.sel.size;
+                                        if (sv.validity.allValid) {
+                                            for (int i = 0; i < cnt; i++) {
+                                                int r = inIdx[i];
+                                                if (match[codes[r]]) outIdx[out++] = r;
+                                            }
+                                        } else {
+                                            for (int i = 0; i < cnt; i++) {
+                                                int r = inIdx[i];
+                                                if (sv.validity.isValid(r) && match[codes[r]]) outIdx[out++] = r;
+                                            }
+                                        }
+                                        remaining = out;
+                                        if (remaining == 0) break;
+                                        sel.size = out;
+                                        chunk.sel = sel;
+                                    }
+                                    continue;
+                                }
+                            }
+                            remaining = ExprEvaluator.applyFilter(f, chunk, sel, simd);
+                            if (remaining == 0) break;
+                        }
+                    }
+
+                    if (remaining > 0 && !dynamicFilters.isEmpty()) {
+                        for (int di = 0; di < dynamicFilters.size(); di++) {
+                            remaining = applyDynamicJoinFilter(dynamicFilters.get(di), chunk, len, sel);
+                            if (remaining == 0) break;
+                        }
+                    }
+                    if (remaining == 0) {
+                        continue;
+                    }
+
+                    // Lazily decode non-filter payload columns once at least 1 chunk matches
+                    if (!payloadLoaded) {
+                        for (int c = 0; c < projectedCols.length; c++) {
+                            if (segs[c] == null) {
+                                segs[c] = rg.pinColumn(projectedCols[c], st.isBypass(c) ? st.alwaysScratchFor(c) : null, st.isBypass(c), simd, pinned, c);
+                            }
+                        }
+                        payloadLoaded = true;
+                    }
+
+                    SelectionVector activeSel = chunk.sel;
+                    boolean sparseGather = activeSel != null && activeSel.size <= 128;
+                    for (int c = 0; c < projectedCols.length; c++) {
+                        if (!isFilterCol(c)) {
+                            if (!sparseGather || !segs[c].readSelected(offset, activeSel, chunk.vectors[c])) {
+                                segs[c].readSlice(offset, len, chunk.vectors[c]);
+                            }
+                        }
+                    }
+                    next.accept(chunk);
                 }
-                next.accept(chunk);
+            }
+        } finally {
+            if (pool != null) {
+                for (int c = 0; c < pinned.length; c++) {
+                    SegmentBufferPool.Entry e = pinned[c];
+                    if (e != null) {
+                        pool.unpin(e);
+                        pinned[c] = null;
+                    }
+                }
             }
         }
+    }
+
+    private static int applyDynamicJoinFilter(DynamicJoinFilter df, DataChunk chunk, int len, SelectionVector sel) {
+        int[] outIdx = sel.indices;
+        int out = 0;
+        long[] bits = df.bits;
+        switch (df.kind) {
+            case DIRECT_BITSET -> {
+                IntColumnVector v = (IntColumnVector) chunk.vectors[df.projCol];
+                int[] data = v.data;
+                int min = df.minInt;
+                int max = df.maxInt;
+                if (chunk.sel == null) {
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < len; i++) {
+                            int k = data[i];
+                            if (k >= min && k <= max) {
+                                int off = k - min;
+                                if ((bits[off >>> 6] & (1L << (off & 63))) != 0L) outIdx[out++] = i;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < len; i++) {
+                            if (v.validity.isValid(i)) {
+                                int k = data[i];
+                                if (k >= min && k <= max) {
+                                    int off = k - min;
+                                    if ((bits[off >>> 6] & (1L << (off & 63))) != 0L) outIdx[out++] = i;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    if (out < len) {
+                        sel.size = out;
+                        chunk.sel = sel;
+                        return out;
+                    }
+                    return len;
+                } else {
+                    int[] inIdx = chunk.sel.indices;
+                    int cnt = chunk.sel.size;
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            int k = data[r];
+                            if (k >= min && k <= max) {
+                                int off = k - min;
+                                if ((bits[off >>> 6] & (1L << (off & 63))) != 0L) outIdx[out++] = r;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            if (v.validity.isValid(r)) {
+                                int k = data[r];
+                                if (k >= min && k <= max) {
+                                    int off = k - min;
+                                    if ((bits[off >>> 6] & (1L << (off & 63))) != 0L) outIdx[out++] = r;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    sel.size = out;
+                    chunk.sel = sel;
+                    return out;
+                }
+            }
+            case INT_BLOOM -> {
+                IntColumnVector v = (IntColumnVector) chunk.vectors[df.projCol];
+                int[] data = v.data;
+                int min = df.minInt;
+                int max = df.maxInt;
+                int bm = df.bloomMask;
+                if (chunk.sel == null) {
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < len; i++) {
+                            int k = data[i];
+                            if (k >= min && k <= max) {
+                                int h = HashJoinTable.mix32(k);
+                                long maskBits = (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+                                if ((bits[h & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < len; i++) {
+                            if (v.validity.isValid(i)) {
+                                int k = data[i];
+                                if (k >= min && k <= max) {
+                                    int h = HashJoinTable.mix32(k);
+                                    long maskBits = (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+                                    if ((bits[h & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    if (out < len) {
+                        sel.size = out;
+                        chunk.sel = sel;
+                        return out;
+                    }
+                    return len;
+                } else {
+                    int[] inIdx = chunk.sel.indices;
+                    int cnt = chunk.sel.size;
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            int k = data[r];
+                            if (k >= min && k <= max) {
+                                int h = HashJoinTable.mix32(k);
+                                long maskBits = (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+                                if ((bits[h & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            if (v.validity.isValid(r)) {
+                                int k = data[r];
+                                if (k >= min && k <= max) {
+                                    int h = HashJoinTable.mix32(k);
+                                    long maskBits = (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+                                    if ((bits[h & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    sel.size = out;
+                    chunk.sel = sel;
+                    return out;
+                }
+            }
+            case LONG_BLOOM -> {
+                LongColumnVector v = (LongColumnVector) chunk.vectors[df.projCol];
+                long[] data = v.data;
+                long min = df.minLong;
+                long max = df.maxLong;
+                int bm = df.bloomMask;
+                if (chunk.sel == null) {
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < len; i++) {
+                            long k = data[i];
+                            if (k >= min && k <= max) {
+                                long h = HashJoinTable.mix64(k);
+                                long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < len; i++) {
+                            if (v.validity.isValid(i)) {
+                                long k = data[i];
+                                if (k >= min && k <= max) {
+                                    long h = HashJoinTable.mix64(k);
+                                    long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                    if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    if (out < len) {
+                        sel.size = out;
+                        chunk.sel = sel;
+                        return out;
+                    }
+                    return len;
+                } else {
+                    int[] inIdx = chunk.sel.indices;
+                    int cnt = chunk.sel.size;
+                    if (v.validity.allValid) {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            long k = data[r];
+                            if (k >= min && k <= max) {
+                                long h = HashJoinTable.mix64(k);
+                                long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            if (v.validity.isValid(r)) {
+                                long k = data[r];
+                                if (k >= min && k <= max) {
+                                    long h = HashJoinTable.mix64(k);
+                                    long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                    if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                                }
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    sel.size = out;
+                    chunk.sel = sel;
+                    return out;
+                }
+            }
+            case PACKED_TWO_INT_BLOOM -> {
+                IntColumnVector v0 = (IntColumnVector) chunk.vectors[df.projCol];
+                IntColumnVector v1 = (IntColumnVector) chunk.vectors[df.projCol2];
+                int[] d0 = v0.data;
+                int[] d1 = v1.data;
+                int bm = df.bloomMask;
+                boolean allValid = v0.validity.allValid && v1.validity.allValid;
+                if (chunk.sel == null) {
+                    if (allValid) {
+                        for (int i = 0; i < len; i++) {
+                            long h = HashJoinTable.mix64(HashJoinTable.packTwoInts(d0[i], d1[i]));
+                            long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                            if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                        }
+                    } else {
+                        for (int i = 0; i < len; i++) {
+                            if (v0.validity.isValid(i) && v1.validity.isValid(i)) {
+                                long h = HashJoinTable.mix64(HashJoinTable.packTwoInts(d0[i], d1[i]));
+                                long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = i;
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    if (out < len) {
+                        sel.size = out;
+                        chunk.sel = sel;
+                        return out;
+                    }
+                    return len;
+                } else {
+                    int[] inIdx = chunk.sel.indices;
+                    int cnt = chunk.sel.size;
+                    if (allValid) {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            long h = HashJoinTable.mix64(HashJoinTable.packTwoInts(d0[r], d1[r]));
+                            long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                            if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = inIdx[i];
+                            if (v0.validity.isValid(r) && v1.validity.isValid(r)) {
+                                long h = HashJoinTable.mix64(HashJoinTable.packTwoInts(d0[r], d1[r]));
+                                long maskBits = (1L << (int) (h >>> 58)) | (1L << (int) ((h >>> 52) & 63));
+                                if ((bits[((int) h) & bm] & maskBits) == maskBits) outIdx[out++] = r;
+                            }
+                        }
+                    }
+                    if (out == 0) return 0;
+                    sel.size = out;
+                    chunk.sel = sel;
+                    return out;
+                }
+            }
+        }
+        return chunk.size();
+    }
+
+    private int checkDynamicFilterZoneMap(DynamicJoinFilter df, RowGroup rg) {
+        return switch (df.kind) {
+            case DIRECT_BITSET, INT_BLOOM ->
+                    rg.zoneMaps[projectedCols[df.projCol]].canSkipIntRange(df.minInt, true, df.maxInt, true) ? -1 : 0;
+            case LONG_BLOOM ->
+                    rg.zoneMaps[projectedCols[df.projCol]].canSkipLongRange(df.minLong, true, df.maxLong, true) ? -1 : 0;
+            case PACKED_TWO_INT_BLOOM -> 0;
+        };
     }
 
     private boolean isFilterCol(int col) {

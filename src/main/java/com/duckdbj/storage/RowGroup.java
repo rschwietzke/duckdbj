@@ -19,6 +19,8 @@ public final class RowGroup {
     private static final int SIMD_GUARD_BYTES = 64;
 
     private static final ThreadLocal<byte[]> IO_SCRATCH = new ThreadLocal<>();
+    private static final ThreadLocal<ColumnSegment.DecodeScratch> POOL_DECODE_SCRATCH =
+            ThreadLocal.withInitial(ColumnSegment.DecodeScratch::new);
 
     public final ColumnSegment[] columns; // non-null when fully in-memory
     public final ZoneMap[] zoneMaps;
@@ -96,16 +98,50 @@ public final class RowGroup {
                 return cached;
             }
             if (scratch == null) {
-                ColumnBlockMeta meta = metas[colIdx];
-                int len = meta.compressedLen();
-                byte[] raw = readBlockScratch(meta.fileOffset(), len);
-                // Must allocate owned arrays (scratch = null) when inserting into shared buffer pool
-                ColumnSegment decoded = ColumnCodec.decode(
-                        meta.type(), rowCount, meta.zoneMap(), meta.encodingTag(), raw, len, null, simd);
+                ColumnSegment decoded = decodeBlock(colIdx, null, simd);
                 return pool.put(poolSlots, colIdx, decoded);
             }
         }
+        return decodeBlock(colIdx, scratch, simd);
+    }
 
+    /**
+     * Returns a ColumnSegment pinned in the {@link SegmentBufferPool} if cached or admitted off-heap.
+     * When {@code pinnedOut[slotIdx]} is set non-null, the caller MUST call
+     * {@link SegmentBufferPool#unpin(SegmentBufferPool.Entry)} when finished scanning the morsel.
+     * On a pool miss, always decodes into reusable thread-local {@code scratch} (zero heap array alloc).
+     */
+    public ColumnSegment pinColumn(int colIdx, ColumnSegment.DecodeScratch scratch, boolean bypassPool,
+                                   boolean simd, SegmentBufferPool.Entry[] pinnedOut, int slotIdx) {
+        if (columns != null) {
+            return columns[colIdx];
+        }
+        if (pool != null) {
+            SegmentBufferPool.Entry e = pool.getPinned(poolSlots, colIdx);
+            if (e != null) {
+                pinnedOut[slotIdx] = e;
+                return e.segment;
+            }
+            if (!bypassPool) {
+                ColumnSegment.DecodeScratch tmp = POOL_DECODE_SCRATCH.get();
+                ColumnSegment decoded = decodeBlock(colIdx, tmp, simd);
+                SegmentBufferPool.Entry inserted = pool.putOffHeapPinned(poolSlots, colIdx, decoded);
+                if (tmp.strBytesBuf != null && tmp.strBytesBuf.length > MAX_RETAINED_IO_SCRATCH) {
+                    tmp.strBytesBuf = null;
+                }
+                if (inserted != null) {
+                    pinnedOut[slotIdx] = inserted;
+                    return inserted.segment;
+                }
+                // Uncacheable / all-pinned fallback: decode safely without aliasing POOL_DECODE_SCRATCH
+                return decodeBlock(colIdx, scratch, simd);
+            }
+            return decodeBlock(colIdx, scratch, simd);
+        }
+        return decodeBlock(colIdx, scratch, simd);
+    }
+
+    private ColumnSegment decodeBlock(int colIdx, ColumnSegment.DecodeScratch scratch, boolean simd) {
         ColumnBlockMeta meta = metas[colIdx];
         int len = meta.compressedLen();
         byte[] raw = readBlockScratch(meta.fileOffset(), len);

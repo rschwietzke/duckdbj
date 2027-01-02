@@ -140,6 +140,54 @@ public final class ColumnarBuffer {
         }
     }
 
+    public void ensureStringCapacity(int col, int neededBytes) {
+        byte[] buf = strBytes[col];
+        if (neededBytes > buf.length) {
+            int nextCap = buf.length == 0 ? 1024 : buf.length * 2;
+            strBytes[col] = Arrays.copyOf(buf, Math.max(neededBytes, nextCap));
+        }
+    }
+
+    public void appendRowFrom(ColumnarBuffer src, int srcRow) {
+        int dstRow = rowCount;
+        ensureCapacity(dstRow + 1);
+        for (int c = 0; c < types.length; c++) {
+            if (!src.isValid(c, srcRow)) {
+                setNull(c, dstRow);
+                if (types[c] == DataType.VARCHAR) {
+                    strOffsets[c][dstRow] = strBytesUsed[c];
+                    strLengths[c][dstRow] = 0;
+                }
+                continue;
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> intCols[c][dstRow] = src.intCols[c][srcRow];
+                case BIGINT -> longCols[c][dstRow] = src.longCols[c][srcRow];
+                case DOUBLE -> doubleCols[c][dstRow] = src.doubleCols[c][srcRow];
+                case BOOLEAN -> boolCols[c][dstRow] = src.boolCols[c][srcRow];
+                case VARCHAR -> appendStringRaw(
+                        c, dstRow, src.strBytes[c], src.strOffsets[c][srcRow], src.strLengths[c][srcRow]);
+            }
+        }
+        rowCount = dstRow + 1;
+    }
+
+    public long estimatedBytes() {
+        long b = 64L;
+        for (int c = 0; c < types.length; c++) {
+            b += switch (types[c]) {
+                case INTEGER, DATE -> (long) rowCount * 4L;
+                case BIGINT, DOUBLE -> (long) rowCount * 8L;
+                case BOOLEAN -> rowCount;
+                case VARCHAR -> (long) rowCount * 8L + strBytesUsed[c];
+            };
+            if (nullBits[c] != null) {
+                b += (long) ((rowCount + 63) >>> 6) * 8L;
+            }
+        }
+        return b;
+    }
+
     public void appendChunk(DataChunk chunk) {
         int n = chunk.size();
         if (n == 0) return;

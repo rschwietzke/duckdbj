@@ -8,6 +8,8 @@ public final class ExecutionContext implements AutoCloseable {
     private int threads;
     private boolean simdEnabled = true;
     private boolean bloomFilterEnabled = true;
+    private long memoryLimitBytes = Math.max(128L * 1024 * 1024, (Runtime.getRuntime().maxMemory() * 3L) / 5L);
+    private final java.util.concurrent.atomic.LongAdder spilledBytes = new java.util.concurrent.atomic.LongAdder();
     private ExecutorService executor;
 
     public ExecutionContext(int threads) {
@@ -53,6 +55,35 @@ public final class ExecutionContext implements AutoCloseable {
 
     public void setBloomFilterEnabled(boolean bloomFilterEnabled) {
         this.bloomFilterEnabled = bloomFilterEnabled;
+    }
+
+    public long memoryLimitBytes() {
+        return memoryLimitBytes;
+    }
+
+    public void setMemoryLimitBytes(long bytes) {
+        if (bytes <= 0) {
+            throw new IllegalArgumentException("memoryLimitBytes must be > 0, got " + bytes);
+        }
+        this.memoryLimitBytes = bytes;
+    }
+
+    public long operatorSpillThresholdBytes() {
+        return Math.max(1L * 1024 * 1024, memoryLimitBytes / 3L);
+    }
+
+    public void recordSpillBytes(long bytes) {
+        if (bytes > 0) {
+            spilledBytes.add(bytes);
+        }
+    }
+
+    public long totalSpilledBytes() {
+        return spilledBytes.sum();
+    }
+
+    public void resetSpillStats() {
+        spilledBytes.reset();
     }
 
     public ExecutorService executor() {

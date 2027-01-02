@@ -25,10 +25,22 @@ public final class PhysicalPlanner {
                 PipelineExecutor.execute(chain.source, chain.operators, sink, ctx);
                 return sink.outputBuffer();
             }
+            if (!topN.keys().isEmpty()) {
+                PipelineChain chain = buildPipeline(topN.input(), ctx);
+                ExternalSortSink sink = new ExternalSortSink(topN.outputTypes(), topN.keys(), limit, offset);
+                PipelineExecutor.execute(chain.source, chain.operators, sink, ctx);
+                return sink.outputBuffer(ctx);
+            }
             ColumnarBuffer input = execute(topN.input(), ctx);
             return TopNSink.topN(input, topN.keys(), limit, offset, ctx);
         }
         if (plan instanceof LogicalPlan.Sort sort) {
+            if (!sort.keys().isEmpty()) {
+                PipelineChain chain = buildPipeline(sort.input(), ctx);
+                ExternalSortSink sink = new ExternalSortSink(sort.outputTypes(), sort.keys(), -1, 0);
+                PipelineExecutor.execute(chain.source, chain.operators, sink, ctx);
+                return sink.outputBuffer(ctx);
+            }
             ColumnarBuffer input = execute(sort.input(), ctx);
             return SortSink.sort(input, sort.keys(), -1, 0, ctx);
         }
@@ -119,15 +131,8 @@ public final class PhysicalPlanner {
         };
     }
 
-    /**
-     * Pushes dynamic build-side min/max range predicates down into the probe pipeline's base TableScanSource
-     * so footer-resident ZoneMaps can prune non-overlapping RowGroups before any disk I/O or scanning.
-     */
-    private static void pushDynamicJoinFilter(PipelineChain probeChain, int[] probeKeyCols, HashJoinTable ht) {
-        if (probeKeyCols.length != 1 || !(probeChain.source instanceof TableScanSource scan)) {
-            return;
-        }
-        int col = probeKeyCols[0];
+    private static int mapProbeColToScan(PipelineChain probeChain, int probeCol) {
+        int col = probeCol;
         for (int i = probeChain.operators.size() - 1; i >= 0; i--) {
             PhysicalOperator op = probeChain.operators.get(i);
             if (op instanceof FilterOperator) {
@@ -136,40 +141,112 @@ public final class PhysicalPlanner {
             if (op instanceof HashJoinProbeOperator prevJoin) {
                 int bc = prevJoin.buildColCount();
                 if (col < bc) {
-                    return; // Key came from an earlier build side, not the base TableScanSource
+                    return -1; // Key came from an earlier build side, not the base TableScanSource
                 }
                 col -= bc;
             } else {
-                return;
+                return -1;
             }
         }
+        return col;
+    }
+
+    /**
+     * Pushes dynamic build-side min/max range predicates and compact semi-join bitset/Bloom filters
+     * down into the probe pipeline's base TableScanSource so ZoneMaps prune RowGroups before I/O
+     * and non-matching probe rows are rejected before loading payload columns.
+     */
+    private static void pushDynamicJoinFilter(PipelineChain probeChain, int[] probeKeyCols, HashJoinTable ht) {
+        if (!(probeChain.source instanceof TableScanSource scan)) {
+            return;
+        }
         DataType[] scanTypes = scan.outputTypes();
+
+        boolean diskWide = scan.isDiskBacked() && scanTypes.length >= 4;
+        if (probeKeyCols.length == 2) {
+            int maxKeys = diskWide ? 524_288 : 262_144;
+            long maxBloomBytes = diskWide ? 1_048_576L : 524_288L;
+            double maxSel = diskWide ? 0.15 : 0.25;
+            if (ht.mode == HashJoinTable.Mode.LONG_KEY
+                    && ht.useBloom && ht.bloom != null
+                    && ht.validKeyCount > 0 && ht.validKeyCount <= maxKeys
+                    && (long) ht.bloom.length * 8L <= maxBloomBytes
+                    && scanTypes.length >= 4) {
+                int col0 = mapProbeColToScan(probeChain, probeKeyCols[0]);
+                int col1 = mapProbeColToScan(probeChain, probeKeyCols[1]);
+                if (col0 >= 0 && col1 >= 0 && col0 < scanTypes.length && col1 < scanTypes.length
+                        && (scanTypes[col0] == DataType.INTEGER || scanTypes[col0] == DataType.DATE)
+                        && (scanTypes[col1] == DataType.INTEGER || scanTypes[col1] == DataType.DATE)) {
+                    double estSel = scan.estimateDynamicTwoIntSelectivity(col0, col1, ht.validKeyCount);
+                    if (estSel <= maxSel) {
+                        scan.addDynamicJoinFilter(TableScanSource.DynamicJoinFilter.forPackedTwoIntBloom(
+                                col0, col1, ht.bloom, ht.bloomMask, estSel));
+                    }
+                }
+            }
+            return;
+        }
+
+        if (probeKeyCols.length != 1) {
+            return;
+        }
+        int col = mapProbeColToScan(probeChain, probeKeyCols[0]);
         if (col < 0 || col >= scanTypes.length) {
             return;
         }
         DataType colType = scanTypes[col];
         if ((ht.mode == HashJoinTable.Mode.DIRECT_INT || ht.mode == HashJoinTable.Mode.INT_KEY)
                 && (colType == DataType.INTEGER || colType == DataType.DATE)
-                && ht.minInt <= ht.maxInt
-                && scan.shouldPushDynamicIntRange(col, ht.minInt, ht.maxInt)) {
-            com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", colType);
-            com.duckdbj.plan.BoundExpr.Const lo = colType == DataType.DATE
-                    ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.minInt)
-                    : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.minInt);
-            com.duckdbj.plan.BoundExpr.Const hi = colType == DataType.DATE
-                    ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.maxInt)
-                    : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.maxInt);
-            scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(ref, lo, hi, false));
+                && ht.minInt <= ht.maxInt) {
+            if (scan.shouldPushDynamicIntRange(col, ht.minInt, ht.maxInt)) {
+                com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", colType);
+                com.duckdbj.plan.BoundExpr.Const lo = colType == DataType.DATE
+                        ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.minInt)
+                        : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.minInt);
+                com.duckdbj.plan.BoundExpr.Const hi = colType == DataType.DATE
+                        ? com.duckdbj.plan.BoundExpr.Const.ofDate(ht.maxInt)
+                        : com.duckdbj.plan.BoundExpr.Const.ofInt(ht.maxInt);
+                scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(ref, lo, hi, false));
+            }
+            int maxIntKeys = diskWide ? 524_288 : 262_144;
+            if (ht.validKeyCount > 0 && ht.validKeyCount <= maxIntKeys) {
+                double estSel = scan.estimateDynamicIntSelectivity(col, ht.minInt, ht.maxInt, ht.validKeyCount);
+                if (ht.mode == HashJoinTable.Mode.DIRECT_INT && ht.validKeyCount <= 262_144 && estSel <= 0.50) {
+                    long[] bits = ht.getOrBuildDirectBitset();
+                    if (bits != null && (long) bits.length * 8L <= 262_144L) {
+                        scan.addDynamicJoinFilter(TableScanSource.DynamicJoinFilter.forDirectBitset(
+                                col, ht.minInt, ht.maxInt, bits, estSel));
+                    }
+                } else if (ht.mode == HashJoinTable.Mode.INT_KEY
+                        && ht.useBloom && ht.bloom != null) {
+                    long maxBloomBytes = diskWide ? 1_048_576L : 262_144L;
+                    double maxSel = diskWide ? 0.15 : 0.45;
+                    if ((long) ht.bloom.length * 8L <= maxBloomBytes && estSel <= maxSel) {
+                        scan.addDynamicJoinFilter(TableScanSource.DynamicJoinFilter.forIntBloom(
+                                col, ht.minInt, ht.maxInt, ht.bloom, ht.bloomMask, estSel));
+                    }
+                }
+            }
         } else if (ht.mode == HashJoinTable.Mode.LONG_KEY
                 && colType == DataType.BIGINT
-                && ht.minLong <= ht.maxLong
-                && scan.shouldPushDynamicLongRange(col, ht.minLong, ht.maxLong)) {
-            com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", DataType.BIGINT);
-            scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(
-                    ref,
-                    com.duckdbj.plan.BoundExpr.Const.ofLong(ht.minLong),
-                    com.duckdbj.plan.BoundExpr.Const.ofLong(ht.maxLong),
-                    false));
+                && ht.minLong <= ht.maxLong) {
+            if (scan.shouldPushDynamicLongRange(col, ht.minLong, ht.maxLong)) {
+                com.duckdbj.plan.BoundExpr.ColRef ref = new com.duckdbj.plan.BoundExpr.ColRef(col, "_dyn_key", DataType.BIGINT);
+                scan.addDynamicFilter(new com.duckdbj.plan.BoundExpr.Between(
+                        ref,
+                        com.duckdbj.plan.BoundExpr.Const.ofLong(ht.minLong),
+                        com.duckdbj.plan.BoundExpr.Const.ofLong(ht.maxLong),
+                        false));
+            }
+            if (ht.useBloom && ht.bloom != null
+                    && ht.validKeyCount > 0 && ht.validKeyCount <= 262_144
+                    && (long) ht.bloom.length * 8L <= 262_144L) {
+                double estSel = scan.estimateDynamicLongSelectivity(col, ht.minLong, ht.maxLong, ht.validKeyCount);
+                if (estSel <= 0.45) {
+                    scan.addDynamicJoinFilter(TableScanSource.DynamicJoinFilter.forLongBloom(
+                            col, ht.minLong, ht.maxLong, ht.bloom, ht.bloomMask, estSel));
+                }
+            }
         }
     }
 

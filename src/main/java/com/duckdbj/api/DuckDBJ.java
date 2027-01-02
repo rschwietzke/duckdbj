@@ -66,6 +66,22 @@ public final class DuckDBJ implements AutoCloseable {
         return ctx.isBloomFilterEnabled();
     }
 
+    public void setMemoryLimitBytes(long bytes) {
+        ctx.setMemoryLimitBytes(bytes);
+    }
+
+    public long memoryLimitBytes() {
+        return ctx.memoryLimitBytes();
+    }
+
+    public long totalSpilledBytes() {
+        return ctx.totalSpilledBytes();
+    }
+
+    public void resetSpillStats() {
+        ctx.resetSpillStats();
+    }
+
     public void execute(String sql) {
         Ast.Statement stmt = Parser.parse(sql);
         switch (stmt) {

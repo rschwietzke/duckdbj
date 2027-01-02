@@ -45,7 +45,9 @@ public final class HashAggregateSink implements PhysicalSink {
      * Returned blocks are unzeroed; callers must overwrite or zero all live words on insert.
      */
     public static final class AggBlockPool {
-        private static final long MAX_POOLED_BYTES = 700L * 1024 * 1024;
+        private static final long MAX_POOLED_BYTES = Math.min(
+                700L * 1024 * 1024,
+                Math.max(32L * 1024 * 1024, Runtime.getRuntime().maxMemory() / 4L));
         private static final class PoolState {
             @SuppressWarnings("unchecked")
             final ConcurrentLinkedQueue<long[]>[] buckets = new ConcurrentLinkedQueue[17];
@@ -195,6 +197,12 @@ public final class HashAggregateSink implements PhysicalSink {
     private List<AggTable> finalParts = List.of();
     private ExecutionContext lastCtx;
     private ColumnarBuffer outputBuffer;
+    private volatile ExecutionContext execCtx;
+    private volatile long spillBudgetBytes = Long.MAX_VALUE;
+    private final AtomicLong approxAggBytes = new AtomicLong();
+    private volatile boolean externalSpillActive = false;
+    private SpillManager.PartitionedSpillFile spillFile;
+    private PhysicalSource externalOutputSource;
 
     public HashAggregateSink(DataType[] inputTypes, int[] groupKeyCols,
                              List<BoundExpr.AggSpec> aggs, DataType[] outputTypes) {
@@ -429,8 +437,22 @@ public final class HashAggregateSink implements PhysicalSink {
         return t == DataType.INTEGER || t == DataType.DATE;
     }
 
+    private void maybeActivateExternalSpill() {
+        if (!externalSpillActive && approxAggBytes.get() >= spillBudgetBytes) {
+            synchronized (this) {
+                if (!externalSpillActive) {
+                    DataType[] spillTypes = hasCanonKeyDicts ? radixBufTypes : inputTypes;
+                    this.spillFile = SpillManager.createPartitioned(RADIX_PARTS, spillTypes, execCtx);
+                    this.externalSpillActive = true;
+                }
+            }
+        }
+    }
+
     @Override
     public LocalSinkState createLocalState(ExecutionContext ctx) {
+        this.execCtx = ctx;
+        this.spillBudgetBytes = ctx.operatorSpillThresholdBytes();
         if (!isScalar) {
             this.useAdaptiveRadix = true;
             return new AdaptiveRadixState(ctx.isSimdEnabled());
@@ -556,6 +578,27 @@ public final class HashAggregateSink implements PhysicalSink {
         DataType[] drainTypes = hasCanonKeyDicts ? radixBufTypes : inputTypes;
         boolean simd = ctx.isSimdEnabled();
 
+        if (externalSpillActive) {
+            for (int w = 0; w < numWorkers; w++) {
+                AdaptiveRadixState aw = adaptiveWorkers.get(w);
+                ColumnarBuffer[] pbs = aw.partBuffers;
+                if (pbs == null) continue;
+                for (int p = 0; p < RADIX_PARTS; p++) {
+                    ColumnarBuffer pb = pbs[p];
+                    if (pb != null && pb.rowCount > 0) {
+                        spillFile.appendPartition(p, pb);
+                        pb.clear();
+                    }
+                    pbs[p] = null;
+                    if (aw.partHashes != null) aw.partHashes[p] = null;
+                }
+            }
+            this.externalOutputSource = new ExternalAggOutputSource(
+                    numWorkers, preHeads, preNexts, preCounts, drainTypes, snapshotCanonDicts(), simd);
+            this.finalParts = List.of();
+            return;
+        }
+
         if (workers <= 1) {
             DataChunk drainChunk = DataChunk.allocate(drainTypes, VectorConstants.STANDARD_VECTOR_SIZE);
             int[][] threadSlotsHolder = new int[1][];
@@ -593,6 +636,85 @@ public final class HashAggregateSink implements PhysicalSink {
         this.finalParts = active;
     }
 
+    private final class ExternalAggOutputSource implements PhysicalSource {
+        private final int numWorkers;
+        private final int[][] preHeads;
+        private final int[][] preNexts;
+        private final int[][] preCounts;
+        private final DataType[] drainTypes;
+        private final byte[][][] dictSnaps;
+        private final boolean simd;
+        private final java.util.concurrent.atomic.AtomicInteger remainingPartitions =
+                new java.util.concurrent.atomic.AtomicInteger(RADIX_PARTS);
+
+        ExternalAggOutputSource(int numWorkers, int[][] preHeads, int[][] preNexts, int[][] preCounts,
+                                DataType[] drainTypes, byte[][][] dictSnaps, boolean simd) {
+            this.numWorkers = numWorkers;
+            this.preHeads = preHeads;
+            this.preNexts = preNexts;
+            this.preCounts = preCounts;
+            this.drainTypes = drainTypes;
+            this.dictSnaps = dictSnaps;
+            this.simd = simd;
+        }
+
+        private final class LocalOutState {
+            final DataChunk drainChunk = DataChunk.allocate(drainTypes, VectorConstants.STANDARD_VECTOR_SIZE);
+            final DataChunk outChunk = DataChunk.allocate(outputTypes, VectorConstants.STANDARD_VECTOR_SIZE);
+            final int[][] threadSlotsHolder = new int[1][];
+        }
+
+        @Override
+        public int morselCount() {
+            return RADIX_PARTS;
+        }
+
+        @Override
+        public Object createLocalState(ExecutionContext ctx) {
+            return new LocalOutState();
+        }
+
+        @Override
+        public void scanMorsel(int p, Object localState, ExecutionContext ctx, PhysicalOperator.Consumer next) {
+            LocalOutState st = (LocalOutState) localState;
+            try {
+                AggTable[] parts = sharedParts;
+                drainRadixPartition(p, numWorkers, preHeads, preNexts, preCounts, parts, st.drainChunk, simd, st.threadSlotsHolder);
+                AggTable pt = parts[p];
+                parts[p] = null; // detach immediately so at most T partitions stay live
+
+                SpillManager.PartitionedSpillFile sf = spillFile;
+                if (sf != null && sf.hasPartitionData(p)) {
+                    if (pt == null) {
+                        pt = new AggTable(256, simd);
+                    }
+                    final AggTable target = pt;
+                    sf.readPartition(p, blk -> blk.emitToConsumer(target::sink, st.drainChunk));
+                }
+
+                if (pt != null && pt.groupCount > 0) {
+                    pt.emitChunks(st.outChunk, next, dictSnaps);
+                    pt.releasePackedBlocks();
+                }
+            } finally {
+                if (remainingPartitions.decrementAndGet() == 0) {
+                    for (int w = 0; w < numWorkers; w++) {
+                        AdaptiveRadixState aw = adaptiveWorkers.get(w);
+                        aw.releaseSpillSlabs();
+                        if (aw.preAgg != null) aw.preAgg.releasePackedBlocks();
+                    }
+                    adaptiveWorkers.clear();
+                    SpillManager.PartitionedSpillFile sf = spillFile;
+                    if (sf != null) {
+                        spillFile = null;
+                        sf.close();
+                    }
+                    sharedParts = null;
+                }
+            }
+        }
+    }
+
     private void drainRadixPartition(int p, int numWorkers, int[][] preHeads, int[][] preNexts, int[][] preCounts,
                                      AggTable[] mergedParts, DataChunk drainChunk, boolean simd, int[][] threadSlotsHolder) {
         AggTable pt = mergedParts[p];
@@ -603,7 +725,14 @@ public final class HashAggregateSink implements PhysicalSink {
             AdaptiveRadixState aw = adaptiveWorkers.get(w);
             ColumnarBuffer[] pbs = aw.partBuffers;
             if (pbs != null && pbs[p] != null) tupleRows += pbs[p].rowCount;
-            if (aw.ilLen != null) tupleRows += aw.ilLen[p];
+            if (aw.ilPos != null) tupleRows += aw.ilPos[p];
+            if (aw.ilSpillCnt != null) {
+                int sc = aw.ilSpillCnt[p];
+                if (sc > 0) {
+                    int[] pr = aw.ilSpillRows[p];
+                    for (int k = 0; k < sc; k++) tupleRows += pr[k];
+                }
+            }
             if (aw.olLen != null) tupleRows += aw.olLen[p];
             if (aw.tiLen != null) tupleRows += aw.tiLen[p];
             if (aw.diLen != null) tupleRows += aw.diLen[p];
@@ -643,7 +772,9 @@ public final class HashAggregateSink implements PhysicalSink {
                 pt = new AggTable(maxGroups, simd, ts, needSlots - 1);
                 detachSlots = true;
             } else {
-                int initCap = isOneStr ? Math.max(512, preGrpSum) : Math.max(128, preGrpSum + (tupleRows >>> 2));
+                int initCap = isOneStr ? Math.max(512, preGrpSum)
+                        : (isIntLong && isNoAggs ? Math.max(256, preGrpSum + (tupleRows >>> 1))
+                        : Math.max(128, preGrpSum + (tupleRows >>> 2)));
                 pt = new AggTable(initCap, simd);
             }
             mergedParts[p] = pt;
@@ -659,9 +790,23 @@ public final class HashAggregateSink implements PhysicalSink {
         }
         for (int w = 0; w < numWorkers; w++) {
             AdaptiveRadixState aw = adaptiveWorkers.get(w);
-            if (aw.ilLen != null && aw.ilLen[p] > 0) {
-                pt.sinkIntLongNoAggsDirect(aw.ilK0[p], aw.ilK1[p], aw.ilH[p], aw.ilLen[p]);
-                aw.ilK0[p] = null; aw.ilK1[p] = null; aw.ilH[p] = null; aw.ilLen[p] = 0;
+            if (aw.ilSpillCnt != null && aw.ilSpillCnt[p] > 0) {
+                int sc = aw.ilSpillCnt[p];
+                long[][] slabs = aw.ilSpillSlabs[p];
+                int[] offs = aw.ilSpillOffs[p];
+                int[] rows = aw.ilSpillRows[p];
+                for (int k = 0; k < sc; k++) {
+                    pt.sinkIntLongRingSliceDirect(slabs[k], offs[k], rows[k]);
+                }
+                aw.ilSpillSlabs[p] = null;
+                aw.ilSpillOffs[p] = null;
+                aw.ilSpillRows[p] = null;
+                aw.ilSpillCnt[p] = 0;
+            }
+            if (aw.ilPos != null && aw.ilPos[p] > 0) {
+                pt.sinkIntLongRingSliceDirect(aw.ilRings[p], 0, aw.ilPos[p]);
+                aw.ilRings[p] = null;
+                aw.ilPos[p] = 0;
             }
             if (aw.olLen != null && aw.olLen[p] > 0) {
                 pt.sinkOneLongNoAggsDirect(aw.olK0[p], aw.olH[p], aw.olLen[p]);
@@ -750,12 +895,229 @@ public final class HashAggregateSink implements PhysicalSink {
      * aggregate partitions in parallel — avoiding huge intermediate ColumnarBuffer materializations.
      */
     public PhysicalSource outputSource() {
+        if (externalOutputSource != null) {
+            return externalOutputSource;
+        }
         return new AggOutputSource(finalParts, outputTypes, snapshotCanonDicts());
+    }
+
+    private static final class IntCountMap {
+        int[] keys;
+        long[] counts;
+        boolean[] used;
+        int mask;
+        int size;
+        boolean hasNull;
+        long nullCount;
+
+        IntCountMap(int initCap) {
+            int cap = Math.max(16, Integer.highestOneBit(Math.max(1, initCap - 1)) << 1);
+            this.keys = new int[cap];
+            this.counts = new long[cap];
+            this.used = new boolean[cap];
+            this.mask = cap - 1;
+        }
+
+        void add(int k, boolean validVal) {
+            int s = HashJoinTable.mix32(k) & mask;
+            while (used[s]) {
+                if (keys[s] == k) {
+                    if (validVal) counts[s]++;
+                    return;
+                }
+                s = (s + 1) & mask;
+            }
+            if ((size + 1) * 2 >= used.length) {
+                rehash(used.length * 2);
+                s = HashJoinTable.mix32(k) & mask;
+                while (used[s]) s = (s + 1) & mask;
+            }
+            used[s] = true;
+            keys[s] = k;
+            counts[s] = validVal ? 1L : 0L;
+            size++;
+        }
+
+        void addCount(int k, long delta) {
+            int s = HashJoinTable.mix32(k) & mask;
+            while (used[s]) {
+                if (keys[s] == k) {
+                    counts[s] += delta;
+                    return;
+                }
+                s = (s + 1) & mask;
+            }
+            if ((size + 1) * 2 >= used.length) {
+                rehash(used.length * 2);
+                s = HashJoinTable.mix32(k) & mask;
+                while (used[s]) s = (s + 1) & mask;
+            }
+            used[s] = true;
+            keys[s] = k;
+            counts[s] = delta;
+            size++;
+        }
+
+        void addNullKey(boolean validVal) {
+            hasNull = true;
+            if (validVal) nullCount++;
+        }
+
+        void mergeFrom(IntCountMap other) {
+            if (other.hasNull) {
+                hasNull = true;
+                nullCount += other.nullCount;
+            }
+            for (int i = 0; i < other.used.length; i++) {
+                if (other.used[i]) {
+                    addCount(other.keys[i], other.counts[i]);
+                }
+            }
+        }
+
+        private void rehash(int newCap) {
+            int[] oldK = keys;
+            long[] oldC = counts;
+            boolean[] oldU = used;
+            keys = new int[newCap];
+            counts = new long[newCap];
+            used = new boolean[newCap];
+            mask = newCap - 1;
+            int nm = mask;
+            for (int i = 0; i < oldU.length; i++) {
+                if (!oldU[i]) continue;
+                int k = oldK[i];
+                int s = HashJoinTable.mix32(k) & nm;
+                while (used[s]) s = (s + 1) & nm;
+                used[s] = true;
+                keys[s] = k;
+                counts[s] = oldC[i];
+            }
+        }
+    }
+
+    private static void accumulatePartIntoIntCountMap(AggTable pt, IntCountMap map) {
+        int gc = pt.groupCount;
+        int[] k0 = pt.intKeys[0];
+        boolean[] n0 = pt.keyIsNull[0];
+        boolean[] n1 = pt.keyIsNull[1];
+        if (n0 == null && n1 == null) {
+            for (int r = 0; r < gc; r++) {
+                map.add(k0[r], true);
+            }
+        } else {
+            for (int r = 0; r < gc; r++) {
+                boolean validVal = (n1 == null || !n1[r]);
+                if (n0 != null && n0[r]) {
+                    map.addNullKey(validVal);
+                } else {
+                    map.add(k0[r], validVal);
+                }
+            }
+        }
+    }
+
+    /**
+     * Rolls up a finalized 2-key key-only {@code (INT/DATE, distinctKey)} deduplication table directly
+     * into {@code (groupKey, COUNT(DISTINCT distinctKey), ...)} without materializing the deduplicated pairs.
+     * Returns {@code null} if this sink is not in the supported layout (caller falls back to rollupSink).
+     */
+    public ColumnarBuffer rollupCountDistinctFirstIntKey(DataType[] outTypes, int countColCount, ExecutionContext ctx) {
+        if (externalOutputSource != null) {
+            return null;
+        }
+        if (gCount != 2 || !isIntOrDate(groupTypes[0]) || !isNoAggs) {
+            return null;
+        }
+        List<AggTable> parts = this.finalParts;
+        if (parts == null || parts.isEmpty()) {
+            this.finalParts = List.of();
+            this.sharedParts = null;
+            this.globalTable = null;
+            return new ColumnarBuffer(outTypes, 0);
+        }
+        long totalRows = 0L;
+        for (int p = 0; p < parts.size(); p++) {
+            AggTable pt = parts.get(p);
+            if (pt.packedBlocks != null || pt.intKeys == null || pt.intKeys[0] == null) {
+                return null;
+            }
+            totalRows += pt.groupCount;
+        }
+        if (totalRows == 0L) {
+            this.finalParts = List.of();
+            this.sharedParts = null;
+            this.globalTable = null;
+            return new ColumnarBuffer(outTypes, 0);
+        }
+
+        IntCountMap merged;
+        int numParts = parts.size();
+        if (numParts > 1 && totalRows >= 65_536L && ctx != null && ctx.threads() > 1) {
+            int workers = Math.min(ctx.threads(), numParts);
+            IntCountMap[] localMaps = new IntCountMap[workers];
+            List<Future<?>> futures = new ArrayList<>(workers);
+            for (int w = 0; w < workers; w++) {
+                final int tid = w;
+                futures.add(ctx.executor().submit(() -> {
+                    IntCountMap lm = new IntCountMap(256);
+                    for (int p = tid; p < numParts; p += workers) {
+                        accumulatePartIntoIntCountMap(parts.get(p), lm);
+                    }
+                    localMaps[tid] = lm;
+                }));
+            }
+            HashJoinBuildSink.waitAll(futures);
+            merged = localMaps[0];
+            for (int w = 1; w < workers; w++) {
+                merged.mergeFrom(localMaps[w]);
+            }
+        } else {
+            merged = new IntCountMap(256);
+            for (int p = 0; p < numParts; p++) {
+                accumulatePartIntoIntCountMap(parts.get(p), merged);
+            }
+        }
+
+        int totalOut = merged.size + (merged.hasNull ? 1 : 0);
+        ColumnarBuffer out = new ColumnarBuffer(outTypes, Math.max(1, totalOut));
+        out.rowCount = totalOut;
+        int row = 0;
+        int[] outK = out.intCols[0];
+        for (int i = 0; i < merged.used.length; i++) {
+            if (!merged.used[i]) continue;
+            outK[row] = merged.keys[i];
+            long cnt = merged.counts[i];
+            for (int c = 0; c < countColCount; c++) {
+                out.longCols[1 + c][row] = cnt;
+            }
+            row++;
+        }
+        if (merged.hasNull) {
+            out.setNull(0, row);
+            long cnt = merged.nullCount;
+            for (int c = 0; c < countColCount; c++) {
+                out.longCols[1 + c][row] = cnt;
+            }
+        }
+
+        this.finalParts = List.of();
+        this.sharedParts = null;
+        this.globalTable = null;
+        return out;
     }
 
     public ColumnarBuffer outputBuffer() {
         if (outputBuffer != null) {
             return outputBuffer;
+        }
+        if (externalOutputSource != null) {
+            ColumnarBuffer[] holder = new ColumnarBuffer[1];
+            PhysicalSink sink = BufferSink.create(outputTypes, holder);
+            PipelineExecutor.execute(externalOutputSource, List.of(), sink, execCtx != null ? execCtx : lastCtx);
+            this.outputBuffer = holder[0];
+            this.externalOutputSource = null;
+            return this.outputBuffer;
         }
         int numParts = finalParts.size();
         if (numParts == 0) {
@@ -923,11 +1285,17 @@ public final class HashAggregateSink implements PhysicalSink {
         int[][] localToGlobalCanon;
         int[][] canonCodesScratch;
 
-        // Zero-copy primitive radix ring buffers for key-only (isNoAggs) INT+BIGINT and BIGINT deduplication
-        int[][] ilK0;
-        long[][] ilK1;
-        long[][] ilH;
-        int[] ilLen;
+        // Zero-copy primitive radix ring buffers & lock-free 2-phase spill slabs for key-only (isNoAggs) INT+BIGINT dedup (CB_Q08/Q09)
+        long[][] ilRings;
+        int[] ilPos;
+        boolean ilTwoPhase;
+        List<long[]> ilWorkerSlabs;
+        long[] ilCurSlab;
+        int ilCurSlabPos;
+        long[][][] ilSpillSlabs;
+        int[][] ilSpillOffs;
+        int[][] ilSpillRows;
+        int[] ilSpillCnt;
         long[][] olK0;
         long[][] olH;
         int[] olLen;
@@ -980,6 +1348,19 @@ public final class HashAggregateSink implements PhysicalSink {
         }
 
         void releaseSpillSlabs() {
+            if (ilWorkerSlabs != null) {
+                for (int i = 0; i < ilWorkerSlabs.size(); i++) {
+                    AggBlockPool.releaseLongBlock(ilWorkerSlabs.get(i));
+                }
+                ilWorkerSlabs.clear();
+                ilWorkerSlabs = null;
+            }
+            ilCurSlab = null;
+            ilCurSlabPos = 0;
+            ilSpillSlabs = null;
+            ilSpillOffs = null;
+            ilSpillRows = null;
+            ilSpillCnt = null;
             if (osWorkerSlabs != null) {
                 for (int i = 0; i < osWorkerSlabs.size(); i++) {
                     AggBlockPool.releaseLongBlock(osWorkerSlabs.get(i));
@@ -1023,10 +1404,14 @@ public final class HashAggregateSink implements PhysicalSink {
             this.partOffsets = new int[RADIX_PARTS];
             this.writePos = new int[RADIX_PARTS];
             if (isIntLong && isNoAggs) {
-                this.ilK0 = new int[RADIX_PARTS][];
-                this.ilK1 = new long[RADIX_PARTS][];
-                this.ilH = new long[RADIX_PARTS][];
-                this.ilLen = new int[RADIX_PARTS];
+                this.ilRings = new long[RADIX_PARTS][];
+                this.ilPos = new int[RADIX_PARTS];
+                this.ilTwoPhase = true;
+                this.ilWorkerSlabs = new ArrayList<>(64);
+                this.ilSpillSlabs = new long[RADIX_PARTS][][];
+                this.ilSpillOffs = new int[RADIX_PARTS][];
+                this.ilSpillRows = new int[RADIX_PARTS][];
+                this.ilSpillCnt = new int[RADIX_PARTS];
             } else if (isOneLong && isNoAggs) {
                 this.olK0 = new long[RADIX_PARTS][];
                 this.olH = new long[RADIX_PARTS][];
@@ -1072,17 +1457,65 @@ public final class HashAggregateSink implements PhysicalSink {
                     this.pkSpillCnt = new int[RADIX_PARTS];
                 }
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushIntLongNoAggs(int p, int len) {
+            if (ilTwoPhase) {
+                int words = len << 1;
+                long[] slab = ilCurSlab;
+                if (slab == null || ilCurSlabPos + words > slab.length) {
+                    if (ilWorkerSlabs.size() < MAX_SPILL_SLABS_PER_WORKER) {
+                        slab = AggBlockPool.acquireLongBlock(PackedSchema.BLK_SIZE * 8); // 32768 longs = 256 KB
+                        ilWorkerSlabs.add(slab);
+                        approxAggBytes.addAndGet((long) slab.length * 8L);
+                        ilCurSlab = slab;
+                        ilCurSlabPos = 0;
+                        maybeActivateExternalSpill();
+                    } else {
+                        slab = null;
+                    }
+                }
+                if (slab != null) {
+                    int off = ilCurSlabPos;
+                    System.arraycopy(ilRings[p], 0, slab, off, words);
+                    ilCurSlabPos = off + words;
+                    int cnt = ilSpillCnt[p];
+                    long[][] ps = ilSpillSlabs[p];
+                    int[] po = ilSpillOffs[p];
+                    int[] pr = ilSpillRows[p];
+                    if (ps == null) {
+                        ps = new long[8][];
+                        po = new int[8];
+                        pr = new int[8];
+                        ilSpillSlabs[p] = ps;
+                        ilSpillOffs[p] = po;
+                        ilSpillRows[p] = pr;
+                    } else if (cnt == ps.length) {
+                        int nc = cnt * 2;
+                        ps = Arrays.copyOf(ps, nc);
+                        po = Arrays.copyOf(po, nc);
+                        pr = Arrays.copyOf(pr, nc);
+                        ilSpillSlabs[p] = ps;
+                        ilSpillOffs[p] = po;
+                        ilSpillRows[p] = pr;
+                    }
+                    ps[cnt] = slab;
+                    po[cnt] = off;
+                    pr[cnt] = len;
+                    ilSpillCnt[p] = cnt + 1;
+                    return;
+                }
+            }
             synchronized (partLocks[p]) {
                 AggTable pt = sharedParts[p];
                 if (pt == null) {
                     pt = new AggTable(partInitCap(), preAgg.simd);
                     sharedParts[p] = pt;
                 }
-                pt.sinkIntLongNoAggsDirect(ilK0[p], ilK1[p], ilH[p], len);
+                pt.sinkIntLongRingSliceDirect(ilRings[p], 0, len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushOneLongNoAggs(int p, int len) {
@@ -1094,6 +1527,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkOneLongNoAggsDirect(olK0[p], olH[p], len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushThreeIntDirect(int p, int len) {
@@ -1105,6 +1539,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkThreeIntDirect(tiK0[p], tiK1[p], tiK2[p], tiH[p], tiV != null ? tiV[p] : null, len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushTwoIntDirect(int p, int len) {
@@ -1116,6 +1551,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkTwoIntDirect(diK0[p], diK1[p], diH[p], diV != null ? diV[p] : null, len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushOneIntDirect(int p, int len) {
@@ -1127,6 +1563,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkOneIntDirect(oiK0[p], oiH[p], oiV != null ? oiV[p] : null, len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushOneStrInline(int p, int len) {
@@ -1137,8 +1574,10 @@ public final class HashAggregateSink implements PhysicalSink {
                     if (osWorkerSlabs.size() < MAX_OS_SPILL_SLABS_PER_WORKER) {
                         slab = AggBlockPool.acquireLongBlock(PackedSchema.BLK_SIZE * 8); // 32768 longs = 256 KB (shared pool bucket)
                         osWorkerSlabs.add(slab);
+                        approxAggBytes.addAndGet((long) slab.length * 8L);
                         osCurSlab = slab;
                         osCurSlabPos = 0;
+                        maybeActivateExternalSpill();
                     } else {
                         slab = null;
                     }
@@ -1182,6 +1621,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkOneStrInlineDirect(osRings[p], len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushPackedRing(int p, int len) {
@@ -1193,8 +1633,10 @@ public final class HashAggregateSink implements PhysicalSink {
                     if (pkWorkerSlabs.size() < MAX_SPILL_SLABS_PER_WORKER) {
                         slab = AggBlockPool.acquireLongBlock(PackedSchema.BLK_SIZE * rw);
                         pkWorkerSlabs.add(slab);
+                        approxAggBytes.addAndGet((long) slab.length * 8L);
                         pkCurSlab = slab;
                         pkCurSlabPos = 0;
+                        maybeActivateExternalSpill();
                     } else {
                         slab = null;
                     }
@@ -1238,9 +1680,16 @@ public final class HashAggregateSink implements PhysicalSink {
                 }
                 pt.sinkPackedRingDirect(pkRings[p], len);
             }
+            maybeActivateExternalSpill();
         }
 
         private void flushPartitionBuffer(int p, ColumnarBuffer pb) {
+            if (externalSpillActive) {
+                spillFile.appendPartition(p, pb);
+                pb.clear();
+                partHashLen[p] = 0;
+                return;
+            }
             long[] ph = partHashes[p];
             int phLen = partHashLen[p];
             synchronized (partLocks[p]) {
@@ -1257,6 +1706,7 @@ public final class HashAggregateSink implements PhysicalSink {
             }
             pb.clear();
             partHashLen[p] = 0;
+            maybeActivateExternalSpill();
         }
 
         private boolean trySinkOneStrInlineRing(DataChunk chunk, int n, int[] idx) {
@@ -1439,7 +1889,7 @@ public final class HashAggregateSink implements PhysicalSink {
             }
             singleRowIdx[0] = r;
             pb.appendRows(chunk, singleRowIdx, 0, 1);
-            if (pb.rowCount >= FLUSH_ROWS) {
+            if (pb.rowCount >= (externalSpillActive ? 1024 : FLUSH_ROWS)) {
                 flushPartitionBuffer(p, pb);
             }
         }
@@ -1652,6 +2102,11 @@ public final class HashAggregateSink implements PhysicalSink {
             if (!partitioned) {
                 preAggRowsSeen += n;
                 preAgg.sink(chunk);
+                if (approxAggBytes.get() >= spillBudgetBytes) {
+                    enablePartitioning();
+                    maybeActivateExternalSpill();
+                    return;
+                }
                 int limit = (preAgg.mixedSlots != null && preAgg.mixedSyncedGroupCount == preAgg.groupCount)
                         ? 131_072 : PRE_AGG_LIMIT;
                 if (preAgg.groupCount > limit) {
@@ -1663,179 +2118,178 @@ public final class HashAggregateSink implements PhysicalSink {
             SelectionVector sel = chunk.sel;
             int[] idx = sel != null ? sel.indices : null;
 
-            if (osPos != null && trySinkOneStrInlineRing(chunk, n, idx)) {
-                return;
-            }
-            if (pkLen != null && trySinkPackedRing(chunk, n, idx)) {
-                return;
-            }
-
-            // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only (INT, BIGINT) deduplication (CB_Q08/Q09)
-            if (ilLen != null
-                    && chunk.vectors[groupKeyCols[0]].validity.allValid
-                    && chunk.vectors[groupKeyCols[1]].validity.allValid) {
-                int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                long[] d1 = ((LongColumnVector) chunk.vectors[groupKeyCols[1]]).data;
-                for (int i = 0; i < n; i++) {
-                    int r = idx != null ? idx[i] : i;
-                    int k0 = d0[r];
-                    long k1 = d1[r];
-                    long h = hashIntLong(k0, k1);
-                    int p = ((int) h) >>> RADIX_SHIFT;
-                    int pos = ilLen[p];
-                    int[] bk0 = ilK0[p];
-                    if (bk0 == null) {
-                        bk0 = new int[FLUSH_ROWS];
-                        ilK0[p] = bk0;
-                        ilK1[p] = new long[FLUSH_ROWS];
-                        ilH[p] = new long[FLUSH_ROWS];
-                    }
-                    bk0[pos] = k0;
-                    ilK1[p][pos] = k1;
-                    ilH[p][pos] = h;
-                    if (++pos == FLUSH_ROWS) {
-                        flushIntLongNoAggs(p, pos);
-                        ilLen[p] = 0;
-                    } else {
-                        ilLen[p] = pos;
-                    }
+            if (!externalSpillActive) {
+                if (osPos != null && trySinkOneStrInlineRing(chunk, n, idx)) {
+                    return;
                 }
-                return;
-            }
-
-            // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only BIGINT deduplication (CB_Q04)
-            if (olLen != null && chunk.vectors[groupKeyCols[0]].validity.allValid) {
-                long[] d0 = ((LongColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                for (int i = 0; i < n; i++) {
-                    int r = idx != null ? idx[i] : i;
-                    long k0 = d0[r];
-                    long h = HashJoinTable.mix64(k0);
-                    int p = ((int) h) >>> RADIX_SHIFT;
-                    int pos = olLen[p];
-                    long[] bk0 = olK0[p];
-                    if (bk0 == null) {
-                        bk0 = new long[FLUSH_ROWS];
-                        olK0[p] = bk0;
-                        olH[p] = new long[FLUSH_ROWS];
-                    }
-                    bk0[pos] = k0;
-                    olH[p][pos] = h;
-                    if (++pos == FLUSH_ROWS) {
-                        flushOneLongNoAggs(p, pos);
-                        olLen[p] = 0;
-                    } else {
-                        olLen[p] = pos;
-                    }
+                if (pkLen != null && trySinkPackedRing(chunk, n, idx)) {
+                    return;
                 }
-                return;
-            }
 
-            // Direct primitive radix scatter for 3-INT (noAggs / COUNT(*) / SUM(double))
-            if (tiLen != null
-                    && chunk.vectors[groupKeyCols[0]].validity.allValid
-                    && chunk.vectors[groupKeyCols[1]].validity.allValid
-                    && chunk.vectors[groupKeyCols[2]].validity.allValid
-                    && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
-                int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
-                int[] d2 = ((IntColumnVector) chunk.vectors[groupKeyCols[2]]).data;
-                double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
-                for (int i = 0; i < n; i++) {
-                    int r = idx != null ? idx[i] : i;
-                    int k0 = d0[r], k1 = d1[r], k2 = d2[r];
-                    int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1 ^ HashJoinTable.mix32(k2)));
-                    int p = h >>> RADIX_SHIFT;
-                    int pos = tiLen[p];
-                    int[] bk0 = tiK0[p];
-                    if (bk0 == null) {
-                        bk0 = new int[FLUSH_ROWS];
-                        tiK0[p] = bk0;
-                        tiK1[p] = new int[FLUSH_ROWS];
-                        tiK2[p] = new int[FLUSH_ROWS];
-                        tiH[p] = new int[FLUSH_ROWS];
-                        if (tiV != null) tiV[p] = new double[FLUSH_ROWS];
+                // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only (INT, BIGINT) deduplication (CB_Q08/Q09)
+                if (ilPos != null
+                        && chunk.vectors[groupKeyCols[0]].validity.allValid
+                        && chunk.vectors[groupKeyCols[1]].validity.allValid) {
+                    int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                    long[] d1 = ((LongColumnVector) chunk.vectors[groupKeyCols[1]]).data;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r];
+                        long k1 = d1[r];
+                        int p = ((int) hashIntLong(k0, k1)) >>> RADIX_SHIFT;
+                        int pos = ilPos[p];
+                        long[] ring = ilRings[p];
+                        if (ring == null) {
+                            ring = new long[FLUSH_ROWS * 2];
+                            ilRings[p] = ring;
+                        }
+                        int off = pos << 1;
+                        ring[off] = k0;
+                        ring[off + 1] = k1;
+                        if (++pos == FLUSH_ROWS) {
+                            flushIntLongNoAggs(p, pos);
+                            ilPos[p] = 0;
+                        } else {
+                            ilPos[p] = pos;
+                        }
                     }
-                    bk0[pos] = k0;
-                    tiK1[p][pos] = k1;
-                    tiK2[p][pos] = k2;
-                    tiH[p][pos] = h;
-                    if (vd != null) tiV[p][pos] = vd[r];
-                    if (++pos == FLUSH_ROWS) {
-                        flushThreeIntDirect(p, pos);
-                        tiLen[p] = 0;
-                    } else {
-                        tiLen[p] = pos;
-                    }
+                    return;
                 }
-                return;
-            }
 
-            // Direct primitive radix scatter for 2-INT (noAggs / COUNT(*) / SUM(double))
-            if (diLen != null
-                    && chunk.vectors[groupKeyCols[0]].validity.allValid
-                    && chunk.vectors[groupKeyCols[1]].validity.allValid
-                    && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
-                int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
-                double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
-                for (int i = 0; i < n; i++) {
-                    int r = idx != null ? idx[i] : i;
-                    int k0 = d0[r], k1 = d1[r];
-                    int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1));
-                    int p = h >>> RADIX_SHIFT;
-                    int pos = diLen[p];
-                    int[] bk0 = diK0[p];
-                    if (bk0 == null) {
-                        bk0 = new int[FLUSH_ROWS];
-                        diK0[p] = bk0;
-                        diK1[p] = new int[FLUSH_ROWS];
-                        diH[p] = new int[FLUSH_ROWS];
-                        if (diV != null) diV[p] = new double[FLUSH_ROWS];
+                // Ultra-fast 1-pass zero-copy primitive radix scatter for key-only BIGINT deduplication (CB_Q04)
+                if (olLen != null && chunk.vectors[groupKeyCols[0]].validity.allValid) {
+                    long[] d0 = ((LongColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        long k0 = d0[r];
+                        long h = HashJoinTable.mix64(k0);
+                        int p = ((int) h) >>> RADIX_SHIFT;
+                        int pos = olLen[p];
+                        long[] bk0 = olK0[p];
+                        if (bk0 == null) {
+                            bk0 = new long[FLUSH_ROWS];
+                            olK0[p] = bk0;
+                            olH[p] = new long[FLUSH_ROWS];
+                        }
+                        bk0[pos] = k0;
+                        olH[p][pos] = h;
+                        if (++pos == FLUSH_ROWS) {
+                            flushOneLongNoAggs(p, pos);
+                            olLen[p] = 0;
+                        } else {
+                            olLen[p] = pos;
+                        }
                     }
-                    bk0[pos] = k0;
-                    diK1[p][pos] = k1;
-                    diH[p][pos] = h;
-                    if (vd != null) diV[p][pos] = vd[r];
-                    if (++pos == FLUSH_ROWS) {
-                        flushTwoIntDirect(p, pos);
-                        diLen[p] = 0;
-                    } else {
-                        diLen[p] = pos;
-                    }
+                    return;
                 }
-                return;
-            }
 
-            // Direct primitive radix scatter for 1-INT (noAggs / COUNT(*) / SUM(double))
-            if (oiLen != null
-                    && chunk.vectors[groupKeyCols[0]].validity.allValid
-                    && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
-                int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
-                double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
-                for (int i = 0; i < n; i++) {
-                    int r = idx != null ? idx[i] : i;
-                    int k0 = d0[r];
-                    int h = HashJoinTable.mix32(k0);
-                    int p = h >>> RADIX_SHIFT;
-                    int pos = oiLen[p];
-                    int[] bk0 = oiK0[p];
-                    if (bk0 == null) {
-                        bk0 = new int[FLUSH_ROWS];
-                        oiK0[p] = bk0;
-                        oiH[p] = new int[FLUSH_ROWS];
-                        if (oiV != null) oiV[p] = new double[FLUSH_ROWS];
+                // Direct primitive radix scatter for 3-INT (noAggs / COUNT(*) / SUM(double))
+                if (tiLen != null
+                        && chunk.vectors[groupKeyCols[0]].validity.allValid
+                        && chunk.vectors[groupKeyCols[1]].validity.allValid
+                        && chunk.vectors[groupKeyCols[2]].validity.allValid
+                        && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
+                    int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                    int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
+                    int[] d2 = ((IntColumnVector) chunk.vectors[groupKeyCols[2]]).data;
+                    double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r], k1 = d1[r], k2 = d2[r];
+                        int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1 ^ HashJoinTable.mix32(k2)));
+                        int p = h >>> RADIX_SHIFT;
+                        int pos = tiLen[p];
+                        int[] bk0 = tiK0[p];
+                        if (bk0 == null) {
+                            bk0 = new int[FLUSH_ROWS];
+                            tiK0[p] = bk0;
+                            tiK1[p] = new int[FLUSH_ROWS];
+                            tiK2[p] = new int[FLUSH_ROWS];
+                            tiH[p] = new int[FLUSH_ROWS];
+                            if (tiV != null) tiV[p] = new double[FLUSH_ROWS];
+                        }
+                        bk0[pos] = k0;
+                        tiK1[p][pos] = k1;
+                        tiK2[p][pos] = k2;
+                        tiH[p][pos] = h;
+                        if (vd != null) tiV[p][pos] = vd[r];
+                        if (++pos == FLUSH_ROWS) {
+                            flushThreeIntDirect(p, pos);
+                            tiLen[p] = 0;
+                        } else {
+                            tiLen[p] = pos;
+                        }
                     }
-                    bk0[pos] = k0;
-                    oiH[p][pos] = h;
-                    if (vd != null) oiV[p][pos] = vd[r];
-                    if (++pos == FLUSH_ROWS) {
-                        flushOneIntDirect(p, pos);
-                        oiLen[p] = 0;
-                    } else {
-                        oiLen[p] = pos;
-                    }
+                    return;
                 }
-                return;
+
+                // Direct primitive radix scatter for 2-INT (noAggs / COUNT(*) / SUM(double))
+                if (diLen != null
+                        && chunk.vectors[groupKeyCols[0]].validity.allValid
+                        && chunk.vectors[groupKeyCols[1]].validity.allValid
+                        && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
+                    int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                    int[] d1 = ((IntColumnVector) chunk.vectors[groupKeyCols[1]]).data;
+                    double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r], k1 = d1[r];
+                        int h = HashJoinTable.mix32(k0 ^ HashJoinTable.mix32(k1));
+                        int p = h >>> RADIX_SHIFT;
+                        int pos = diLen[p];
+                        int[] bk0 = diK0[p];
+                        if (bk0 == null) {
+                            bk0 = new int[FLUSH_ROWS];
+                            diK0[p] = bk0;
+                            diK1[p] = new int[FLUSH_ROWS];
+                            diH[p] = new int[FLUSH_ROWS];
+                            if (diV != null) diV[p] = new double[FLUSH_ROWS];
+                        }
+                        bk0[pos] = k0;
+                        diK1[p][pos] = k1;
+                        diH[p][pos] = h;
+                        if (vd != null) diV[p][pos] = vd[r];
+                        if (++pos == FLUSH_ROWS) {
+                            flushTwoIntDirect(p, pos);
+                            diLen[p] = 0;
+                        } else {
+                            diLen[p] = pos;
+                        }
+                    }
+                    return;
+                }
+
+                // Direct primitive radix scatter for 1-INT (noAggs / COUNT(*) / SUM(double))
+                if (oiLen != null
+                        && chunk.vectors[groupKeyCols[0]].validity.allValid
+                        && (!isSingleSumDouble || chunk.vectors[aggArgCols[0]].validity.allValid)) {
+                    int[] d0 = ((IntColumnVector) chunk.vectors[groupKeyCols[0]]).data;
+                    double[] vd = isSingleSumDouble ? ((DoubleColumnVector) chunk.vectors[aggArgCols[0]]).data : null;
+                    for (int i = 0; i < n; i++) {
+                        int r = idx != null ? idx[i] : i;
+                        int k0 = d0[r];
+                        int h = HashJoinTable.mix32(k0);
+                        int p = h >>> RADIX_SHIFT;
+                        int pos = oiLen[p];
+                        int[] bk0 = oiK0[p];
+                        if (bk0 == null) {
+                            bk0 = new int[FLUSH_ROWS];
+                            oiK0[p] = bk0;
+                            oiH[p] = new int[FLUSH_ROWS];
+                            if (oiV != null) oiV[p] = new double[FLUSH_ROWS];
+                        }
+                        bk0[pos] = k0;
+                        oiH[p][pos] = h;
+                        if (vd != null) oiV[p][pos] = vd[r];
+                        if (++pos == FLUSH_ROWS) {
+                            flushOneIntDirect(p, pos);
+                            oiLen[p] = 0;
+                        } else {
+                            oiLen[p] = pos;
+                        }
+                    }
+                    return;
+                }
             }
 
             if (rowParts.length < n) {
@@ -2044,7 +2498,7 @@ public final class HashAggregateSink implements PhysicalSink {
                 } else {
                     pb.appendRows(chunk, sortedRowIdx, partOffsets[p], cnt);
                 }
-                if (pb.rowCount >= FLUSH_ROWS) {
+                if (pb.rowCount >= (externalSpillActive ? 1024 : FLUSH_ROWS)) {
                     flushPartitionBuffer(p, pb);
                 }
             }
@@ -2405,7 +2859,12 @@ public final class HashAggregateSink implements PhysicalSink {
                 if (boolStates[a] != null) boolStates[a] = Arrays.copyOf(boolStates[a], newCap);
                 if (aggStrValues[a] != null) aggStrValues[a] = Arrays.copyOf(aggStrValues[a], newCap);
             }
+            int delta = newCap - capacity;
             capacity = newCap;
+            if (delta > 0 && !isScalar) {
+                long estPerRow = 8L + (long) gCount * 16L + (long) aCount * 16L;
+                approxAggBytes.addAndGet((long) delta * estPerRow);
+            }
         }
 
         void markKeyNull(int g, int gid) {
@@ -2457,8 +2916,12 @@ public final class HashAggregateSink implements PhysicalSink {
                     newSlots[s] = g;
                 }
             }
+            int oldSlotsLen = slots != null ? slots.length : 0;
             slots = newSlots;
             slotMask = mask;
+            if (newSlotCap > oldSlotsLen) {
+                approxAggBytes.addAndGet((long) (newSlotCap - oldSlotsLen) * 4L);
+            }
         }
 
         void initAggRow(int gid) {
@@ -4186,18 +4649,19 @@ public final class HashAggregateSink implements PhysicalSink {
             }
         }
 
-        void sinkIntLongNoAggsDirect(int[] k0s, long[] k1s, long[] hs, int len) {
+        void sinkIntLongRingSliceDirect(long[] buf, int off, int rows) {
             int[] ik0 = intKeys[0];
             long[] lk1 = longKeys[1];
             boolean[] n0 = keyIsNull[0];
             boolean[] n1 = keyIsNull[1];
             int[] sl = slots;
             int sm = slotMask;
+            int end = off + (rows << 1);
             if (n0 == null && n1 == null) {
-                for (int i = 0; i < len; i++) {
-                    int k0 = k0s[i];
-                    long k1 = k1s[i];
-                    long h = hs[i];
+                for (int idx = off; idx < end; idx += 2) {
+                    int k0 = (int) buf[idx];
+                    long k1 = buf[idx + 1];
+                    long h = hashIntLong(k0, k1);
                     int s = ((int) h) & sm;
                     boolean found = false;
                     while (true) {
@@ -4230,10 +4694,10 @@ public final class HashAggregateSink implements PhysicalSink {
                     }
                 }
             } else {
-                for (int i = 0; i < len; i++) {
-                    int k0 = k0s[i];
-                    long k1 = k1s[i];
-                    long h = hs[i];
+                for (int idx = off; idx < end; idx += 2) {
+                    int k0 = (int) buf[idx];
+                    long k1 = buf[idx + 1];
+                    long h = hashIntLong(k0, k1);
                     int s = ((int) h) & sm;
                     boolean found = false;
                     while (true) {

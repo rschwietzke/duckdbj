@@ -46,6 +46,27 @@ public final class HashJoinTable {
     public long[] bloom; // 64-bit word Bloom filter
     public int bloomMask;
     public boolean useBloom;
+    public int validKeyCount;
+    private volatile long[] directBitset;
+
+    public long[] getOrBuildDirectBitset() {
+        if (mode != Mode.DIRECT_INT || directRow == null || directRow.length > 8_388_608) {
+            return null;
+        }
+        long[] existing = directBitset;
+        if (existing != null) {
+            return existing;
+        }
+        int[] dr = directRow;
+        long[] bits = new long[(dr.length + 63) >>> 6];
+        for (int i = 0; i < dr.length; i++) {
+            if (dr[i] != -1) {
+                bits[i >>> 6] |= (1L << (i & 63));
+            }
+        }
+        this.directBitset = bits;
+        return bits;
+    }
 
     // Optional per-column dictionaries for low-cardinality (<= 8192 distinct) build VARCHAR payload columns
     public byte[][][] buildDictValues;
@@ -139,6 +160,7 @@ public final class HashJoinTable {
         this.minInt = min;
         this.maxInt = max;
         this.intKeys = kCol;
+        this.validKeyCount = valid;
 
         long range = (long) max - (long) min + 1L;
         long maxAllowed = Math.min(16_000_000L, Math.max(262_144L, (long) valid * 32L));
@@ -451,6 +473,7 @@ public final class HashJoinTable {
         if (threads <= 1) {
             int min = Integer.MAX_VALUE;
             int max = Integer.MIN_VALUE;
+            int valid = 0;
             for (int r = 0; r < n; r++) {
                 if (hasNulls && !payload.isValid(kc, r)) {
                     next[r] = -1;
@@ -459,6 +482,7 @@ public final class HashJoinTable {
                 int k = kCol[r];
                 if (k < min) min = k;
                 if (k > max) max = k;
+                valid++;
                 int h = mix32(k);
                 int b = h & mask;
                 next[r] = head[b];
@@ -470,6 +494,7 @@ public final class HashJoinTable {
             }
             this.minInt = min;
             this.maxInt = max;
+            this.validKeyCount = valid;
             return;
         }
 
@@ -533,6 +558,7 @@ public final class HashJoinTable {
             }
         }
         partStart[parts] = totalValid;
+        this.validKeyCount = totalValid;
         int[] partRows = new int[totalValid];
         futures.clear();
         for (int t = 0; t < threads; t++) {
@@ -610,6 +636,7 @@ public final class HashJoinTable {
         if (threads <= 1) {
             long min = Long.MAX_VALUE;
             long max = Long.MIN_VALUE;
+            int valid = 0;
             for (int r = 0; r < n; r++) {
                 if (nullCheck && anyNull(r)) {
                     next[r] = -1;
@@ -618,6 +645,7 @@ public final class HashJoinTable {
                 long k = keys[r];
                 if (k < min) min = k;
                 if (k > max) max = k;
+                valid++;
                 long h = mix64(k);
                 int b = ((int) h) & mask;
                 next[r] = head[b];
@@ -629,6 +657,7 @@ public final class HashJoinTable {
             }
             this.minLong = min;
             this.maxLong = max;
+            this.validKeyCount = valid;
             return;
         }
 
@@ -692,6 +721,7 @@ public final class HashJoinTable {
             }
         }
         partStart[parts] = totalValid;
+        this.validKeyCount = totalValid;
         int[] partRows = new int[totalValid];
         futures.clear();
         for (int t = 0; t < threads; t++) {

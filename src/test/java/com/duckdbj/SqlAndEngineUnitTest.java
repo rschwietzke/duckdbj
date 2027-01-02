@@ -2,6 +2,7 @@ package com.duckdbj;
 
 import com.duckdbj.api.DuckDBJ;
 import com.duckdbj.api.QueryResult;
+import com.duckdbj.types.DataType;
 import com.duckdbj.types.DateUtil;
 import com.duckdbj.vector.SimdKernels;
 import org.junit.jupiter.api.Test;
@@ -2391,7 +2392,618 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testOffHeapSegmentBufferPoolAllTypesEvictionAndConcurrency() throws Exception {
+        java.nio.file.Path tmpFile = java.nio.file.Files.createTempFile("duckdbj_offheap_pool_", ".duckj");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            st.execute("CREATE TABLE oh_t (k INTEGER, l BIGINT, d DOUBLE, dt DATE, b BOOLEAN, dstr VARCHAR, fstr VARCHAR)");
+            String q1 = "SELECT dstr, COUNT(*) AS cnt, COUNT(fstr) AS cf, SUM(l) AS sl, SUM(d) AS sd FROM oh_t WHERE k >= 100 AND dstr = 'TAG_3' GROUP BY dstr ORDER BY dstr";
+            String q2 = "SELECT b, COUNT(*) AS cnt, COUNT(dt) AS cdt, MIN(k) AS mnk, MAX(k) AS mxk FROM oh_t WHERE dt >= DATE '2020-01-10' GROUP BY b ORDER BY b NULLS FIRST";
+            String q3 = "SELECT COUNT(*) AS cnt, COUNT(k) AS ck, COUNT(l) AS cl, COUNT(d) AS cd, COUNT(fstr) AS cf, SUM(d) AS sd FROM oh_t";
+
+            try (DuckDBJ db = new DuckDBJ(4)) {
+                db.execute("CREATE TABLE oh_t (k INTEGER, l BIGINT, d DOUBLE, dt DATE, b BOOLEAN, dstr VARCHAR, fstr VARCHAR)");
+                var app = db.catalog().require("oh_t").appender();
+                String[] tags = new String[16];
+                for (int i = 0; i < tags.length; i++) tags[i] = "TAG_" + i;
+                int baseEpoch = com.duckdbj.types.DateUtil.parseDate("2020-01-01");
+                for (int i = 0; i < 260_000; i++) {
+                    boolean isNull = (i % 19 == 0);
+                    app.beginRow();
+                    if (isNull) {
+                        app.appendNull(0);
+                        app.appendNull(1);
+                        app.appendNull(2);
+                        app.appendNull(3);
+                        app.appendNull(4);
+                        app.appendNull(5);
+                        app.appendNull(6);
+                    } else {
+                        int k = (i % 2000) - 500;
+                        long l = ((long) (i % 5000) - 2500L) * 10_000L;
+                        double d = ((i % 700) - 350) * 0.25;
+                        int dtDays = baseEpoch + (i % 365);
+                        boolean b = (i & 1) == 0;
+                        String dstr = tags[i % tags.length];
+                        int padLen = i % 33;
+                        String fstr = "KEY_" + (i % 15_000) + "_" + "x".repeat(padLen);
+                        app.appendInt(0, k);
+                        app.appendLong(1, l);
+                        app.appendDouble(2, d);
+                        app.appendDate(3, dtDays);
+                        app.appendBoolean(4, b);
+                        app.appendString(5, dstr);
+                        app.appendString(6, fstr);
+                    }
+                    app.endRow();
+                }
+                app.commit();
+                db.saveToFile(tmpFile);
+
+                // Load identical dataset into DuckDB C++ via CSV export from temp file
+                java.nio.file.Path csvFile = java.nio.file.Files.createTempFile("duckdbj_offheap_csv_", ".csv");
+                try {
+                    try (java.io.BufferedWriter w = java.nio.file.Files.newBufferedWriter(csvFile)) {
+                        for (int i = 0; i < 260_000; i++) {
+                            if (i % 19 == 0) {
+                                w.write(",,,,,,\n");
+                            } else {
+                                int k = (i % 2000) - 500;
+                                long l = ((long) (i % 5000) - 2500L) * 10_000L;
+                                double d = ((i % 700) - 350) * 0.25;
+                                String dtStr = com.duckdbj.types.DateUtil.formatDate(baseEpoch + (i % 365));
+                                boolean b = (i & 1) == 0;
+                                String dstr = tags[i % tags.length];
+                                String fstr = "KEY_" + (i % 15_000) + "_" + "x".repeat(i % 33);
+                                w.write(k + "," + l + "," + d + "," + dtStr + "," + b + "," + dstr + "," + fstr + "\n");
+                            }
+                        }
+                    }
+                    st.execute("COPY oh_t FROM '" + csvFile.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+                } finally {
+                    java.nio.file.Files.deleteIfExists(csvFile);
+                }
+            }
+
+            var exp1 = DuckDbCrossCheckTest.runDuckDb(conn, q1);
+            var exp2 = DuckDbCrossCheckTest.runDuckDb(conn, q2);
+            var exp3 = DuckDbCrossCheckTest.runDuckDb(conn, q3);
+
+            // 1. Tight 3.5 MB pool -> off-heap direct buffers, Clock-LRU eviction, direct buffer pooling, 4T concurrency
+            long tightBudget = 3_500_000L;
+            try (DuckDBJ pooled = DuckDBJ.open(tmpFile, 4, tightBudget)) {
+                var pool = pooled.bufferPool();
+                assertNotNull(pool);
+
+                // Alternate scans across distinct columns to force evictions and buffer reuse
+                pooled.query("SELECT SUM(l) FROM oh_t");
+                pooled.query("SELECT SUM(d) FROM oh_t");
+                pooled.query("SELECT COUNT(fstr) FROM oh_t");
+                assertTrue(pool.offHeapBytes() > 0, "Expected off-heap direct buffer bytes > 0");
+                assertTrue(pool.evictions() > 0, "Expected Clock-LRU evictions in tight 3.5 MB pool");
+                assertTrue(pool.usedBytes() <= tightBudget, "Pool exceeded budget: " + pool.usedBytes());
+                assertTrue(pool.pooledDirectBufferCount() > 0, "Expected evicted direct buffers to be recycled into pool");
+
+                var exec = java.util.concurrent.Executors.newFixedThreadPool(4);
+                try {
+                    java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+                    for (int t = 0; t < 4; t++) {
+                        futures.add(exec.submit(() -> {
+                            for (int iter = 0; iter < 4; iter++) {
+                                DuckDbCrossCheckTest.assertResultsMatch("offheap q1", exp1, pooled.query(q1));
+                                DuckDbCrossCheckTest.assertResultsMatch("offheap q2", exp2, pooled.query(q2));
+                                DuckDbCrossCheckTest.assertResultsMatch("offheap q3", exp3, pooled.query(q3));
+                            }
+                        }));
+                    }
+                    for (var f : futures) f.get();
+                } finally {
+                    exec.shutdown();
+                }
+                assertTrue(pool.usedBytes() <= tightBudget, "Pool exceeded budget after concurrency: " + pool.usedBytes());
+
+                pool.clear();
+                assertEquals(0L, pool.offHeapBytes(), "clear() must release all live off-heap bytes");
+                assertEquals(0, pool.pooledDirectBufferCount(), "clear() must clear pooled direct buffers");
+            }
+
+            // 2. Generous 32 MB pool -> 0 evictions, 0 misses on 2nd query, off-heap bytes > 0
+            try (DuckDBJ warm = DuckDBJ.open(tmpFile, 4, 32L * 1024 * 1024)) {
+                var pool = warm.bufferPool();
+                assertNotNull(pool);
+                DuckDbCrossCheckTest.assertResultsMatch("warm q1", exp1, warm.query(q1));
+                DuckDbCrossCheckTest.assertResultsMatch("warm q2", exp2, warm.query(q2));
+                DuckDbCrossCheckTest.assertResultsMatch("warm q3", exp3, warm.query(q3));
+                assertTrue(pool.offHeapBytes() > 0, "Expected off-heap direct buffer bytes > 0 in 32 MB pool");
+                assertEquals(0L, pool.evictions(), "32 MB pool should have 0 evictions");
+                pool.resetStats();
+                DuckDbCrossCheckTest.assertResultsMatch("warm q1 #2", exp1, warm.query(q1));
+                DuckDbCrossCheckTest.assertResultsMatch("warm q2 #2", exp2, warm.query(q2));
+                DuckDbCrossCheckTest.assertResultsMatch("warm q3 #2", exp3, warm.query(q3));
+                assertEquals(0L, pool.misses(), "Second run in 32 MB pool should have 0 misses");
+                assertTrue(pool.hits() > 0, "Second run should hit off-heap pool");
+            }
+        } finally {
+            java.nio.file.Files.deleteIfExists(tmpFile);
+        }
+    }
+
+    @Test
+    void testDynamicSemiJoinBitsetAndBloomFilterPushdown() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_dynjoin_r6_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddlFact = "CREATE TABLE fact (pk INTEGER, sk INTEGER, lk BIGINT, v DOUBLE)";
+            String ddlDimP = "CREATE TABLE dim_p (pk INTEGER, grp VARCHAR)";
+            String ddlDimS = "CREATE TABLE dim_s (sk INTEGER, cat VARCHAR)";
+            String ddlDimDup = "CREATE TABLE dim_dup (pk INTEGER, tag VARCHAR)";
+            String ddlDimL = "CREATE TABLE dim_l (lk BIGINT, w DOUBLE)";
+            String ddlDimPair = "CREATE TABLE dim_pair (pk INTEGER, sk INTEGER, cost DOUBLE)";
+            for (String ddl : new String[]{ddlFact, ddlDimP, ddlDimS, ddlDimDup, ddlDimL, ddlDimPair}) {
+                db.execute(ddl);
+                st.execute(ddl);
+            }
+
+            StringBuilder sbFact = new StringBuilder(1 << 20);
+            for (int i = 0; i < 80_000; i++) {
+                String pk = (i % 37 == 0) ? "" : String.valueOf((i % 20_000) - 500);
+                String sk = (i % 29 == 0) ? "" : String.valueOf((i % 2_000) + 1);
+                String lk = (i % 41 == 0) ? "" : String.valueOf(i % 2 == 0
+                        ? 1_000_000_000L + (i % 20_000)
+                        : -1_000_000_000L - (i % 20_000));
+                double v = ((i % 97) + 1) * 0.5;
+                sbFact.append(pk).append(',').append(sk).append(',').append(lk).append(',').append(v).append('\n');
+            }
+            java.nio.file.Path fFact = dir.resolve("fact.csv");
+            java.nio.file.Files.writeString(fFact, sbFact);
+            db.loadCsv("fact", fFact, ',', false);
+            st.execute("COPY fact FROM '" + fFact.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // dim_p: ~5% sparse pk across the entire [-500, 19499] min-max span (min/max alone prunes 0%!)
+            StringBuilder sbDimP = new StringBuilder();
+            for (int pk = -500; pk < 19_500; pk += 20) {
+                sbDimP.append(pk).append(",G").append(Math.abs(pk) % 5).append('\n');
+            }
+            // Add the very last key so min-max range matches the full fact range
+            sbDimP.append(19_499).append(",G0\n");
+            java.nio.file.Path fDimP = dir.resolve("dim_p.csv");
+            java.nio.file.Files.writeString(fDimP, sbDimP);
+            db.loadCsv("dim_p", fDimP, ',', false);
+            st.execute("COPY dim_p FROM '" + fDimP.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // dim_s: ~20% sparse sk across [1, 2000]
+            StringBuilder sbDimS = new StringBuilder();
+            for (int sk = 1; sk <= 2000; sk += 5) {
+                sbDimS.append(sk).append(",C").append(sk % 4).append('\n');
+            }
+            sbDimS.append(2000).append(",C0\n");
+            java.nio.file.Path fDimS = dir.resolve("dim_s.csv");
+            java.nio.file.Files.writeString(fDimS, sbDimS);
+            db.loadCsv("dim_s", fDimS, ',', false);
+            st.execute("COPY dim_s FROM '" + fDimS.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // dim_dup: duplicate keys forcing HashJoinTable.Mode.INT_KEY with Bloom filter
+            StringBuilder sbDimDup = new StringBuilder();
+            for (int pk = -500; pk < 19_500; pk += 20) {
+                sbDimDup.append(pk).append(",T1\n");
+                sbDimDup.append(pk).append(",T2\n");
+            }
+            sbDimDup.append(19_499).append(",T1\n");
+            java.nio.file.Path fDimDup = dir.resolve("dim_dup.csv");
+            java.nio.file.Files.writeString(fDimDup, sbDimDup);
+            db.loadCsv("dim_dup", fDimDup, ',', false);
+            st.execute("COPY dim_dup FROM '" + fDimDup.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // dim_l: ~5% sparse BIGINT keys (both negative & positive) plus NULL key
+            StringBuilder sbDimL = new StringBuilder();
+            for (int i = 0; i < 20_000; i += 20) {
+                sbDimL.append(1_000_000_000L + i).append(",1.5\n");
+                sbDimL.append(-1_000_000_000L - i).append(",2.5\n");
+            }
+            sbDimL.append(",9.9\n");
+            java.nio.file.Path fDimL = dir.resolve("dim_l.csv");
+            java.nio.file.Files.writeString(fDimL, sbDimL);
+            db.loadCsv("dim_l", fDimL, ',', false);
+            st.execute("COPY dim_l FROM '" + fDimL.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // dim_pair: ~1% sparse (pk, sk) pairs across the full [-500, 19499] x [1, 2000] range (TPCH_Q9 style)
+            StringBuilder sbDimPair = new StringBuilder();
+            for (int i = 0; i < 20_000; i += 100) {
+                int pk = i - 500;
+                int sk = (i % 2_000) + 1;
+                sbDimPair.append(pk).append(',').append(sk).append(',').append((i % 13) * 0.25).append('\n');
+            }
+            sbDimPair.append(19_499).append(',').append(2000).append(",1.25\n");
+            sbDimPair.append(",10,2.5\n");
+            sbDimPair.append("100,,3.5\n");
+            java.nio.file.Path fDimPair = dir.resolve("dim_pair.csv");
+            java.nio.file.Files.writeString(fDimPair, sbDimPair);
+            db.loadCsv("dim_pair", fDimPair, ',', false);
+            st.execute("COPY dim_pair FROM '" + fDimPair.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // Directly verify HashJoinTable bitset API on sparse DIRECT_INT table
+            var bufP = new com.duckdbj.exec.ColumnarBuffer(new DataType[]{DataType.INTEGER}, 3);
+            bufP.intCols[0][0] = -500;
+            bufP.intCols[0][1] = 0;
+            bufP.intCols[0][2] = 19_499;
+            bufP.rowCount = 3;
+            var htDirect = new com.duckdbj.exec.HashJoinTable(
+                    new DataType[]{DataType.INTEGER}, new int[]{0}, bufP, true, null);
+            assertEquals(com.duckdbj.exec.HashJoinTable.Mode.DIRECT_INT, htDirect.mode);
+            assertEquals(3, htDirect.validKeyCount);
+            long[] bits = htDirect.getOrBuildDirectBitset();
+            assertNotNull(bits, "Expected DIRECT_INT HashJoinTable to build exact semi-join bitset");
+            assertTrue((bits[0] & 1L) != 0);
+            assertTrue((bits[500 >>> 6] & (1L << (500 & 63))) != 0);
+            assertEquals(0L, bits[1 >>> 6] & (1L << (1 & 63)));
+
+            // Directly verify PACKED_TWO_INT_BLOOM factory
+            assertNotNull(com.duckdbj.exec.TableScanSource.DynamicJoinFilter.forPackedTwoIntBloom(
+                    0, 1, new long[16], 15, 0.01));
+
+            String[] queries = {
+                    // 1. Single sparse DIRECT_INT join
+                    "SELECT dp.grp, COUNT(*) AS cnt, SUM(f.v) AS sv FROM fact f JOIN dim_p dp ON f.pk = dp.pk GROUP BY dp.grp ORDER BY dp.grp",
+                    // 2. 2-way sparse star join (tests probe column offset shifting across HashJoinProbeOperator!)
+                    "SELECT dp.grp, ds.cat, COUNT(*) AS cnt, SUM(f.v) AS sv FROM fact f JOIN dim_p dp ON f.pk = dp.pk JOIN dim_s ds ON f.sk = ds.sk GROUP BY dp.grp, ds.cat ORDER BY dp.grp, ds.cat",
+                    // 3. Duplicate-key INT_KEY Bloom filter join
+                    "SELECT dd.tag, COUNT(*) AS cnt, SUM(f.v) AS sv FROM fact f JOIN dim_dup dd ON f.pk = dd.pk GROUP BY dd.tag ORDER BY dd.tag",
+                    // 4. Sparse BIGINT LONG_KEY Bloom filter join (with negative keys & NULLs)
+                    "SELECT COUNT(*) AS cnt, SUM(f.v * dl.w) AS sw FROM fact f JOIN dim_l dl ON f.lk = dl.lk",
+                    // 5. Empty filtered build side
+                    "SELECT COUNT(*) AS cnt FROM fact f JOIN dim_p dp ON f.pk = dp.pk WHERE dp.grp = 'NONE'",
+                    // 6. Sparse 2-key (INT, INT) PACKED_TWO_INT_BLOOM join (TPCH_Q9 style)
+                    "SELECT COUNT(*) AS cnt, SUM(f.v - dp.cost) AS net FROM fact f JOIN dim_pair dp ON f.pk = dp.pk AND f.sk = dp.sk"
+            };
+
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    for (boolean simd : new boolean[]{false, true}) {
+                        db.setThreads(t);
+                        db.setSimdEnabled(simd);
+                        QueryResult actual = db.query(sql);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + ", simd=" + simd + "]", expected, actual);
+                    }
+                }
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testTwoPhaseIntLongAndDirectCountDistinctRollup() throws Exception {
+        // Eligibility helper checks
+        var colRef = new com.duckdbj.plan.BoundExpr.ColRef(1, "_dist_key", DataType.BIGINT);
+        var countAgg = new com.duckdbj.plan.BoundExpr.AggSpec(
+                com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.COUNT, colRef, DataType.BIGINT, "c", false);
+        var sumAgg = new com.duckdbj.plan.BoundExpr.AggSpec(
+                com.duckdbj.plan.BoundExpr.AggSpec.AggFunc.SUM, colRef, DataType.BIGINT, "s", false);
+        assertTrue(com.duckdbj.exec.DistinctHashAggregateSink.isDirectCountDistinctIntKeyEligible(
+                1, new DataType[]{DataType.INTEGER}, java.util.List.of(countAgg)));
+        assertTrue(com.duckdbj.exec.DistinctHashAggregateSink.isDirectCountDistinctIntKeyEligible(
+                1, new DataType[]{DataType.DATE}, java.util.List.of(countAgg, countAgg)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isDirectCountDistinctIntKeyEligible(
+                1, new DataType[]{DataType.INTEGER}, java.util.List.of(sumAgg)));
+        assertFalse(com.duckdbj.exec.DistinctHashAggregateSink.isDirectCountDistinctIntKeyEligible(
+                1, new DataType[]{DataType.VARCHAR}, java.util.List.of(countAgg)));
+
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_cd_il_r6_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddl = "CREATE TABLE cd_il (reg INTEGER, uid BIGINT, m1 INTEGER, m2 DOUBLE)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            StringBuilder sb = new StringBuilder(1 << 20);
+            for (int i = 0; i < 60_000; i++) {
+                String reg;
+                String uid;
+                if (i < 40) {
+                    // reg groups where ALL uid values are NULL -> COUNT(DISTINCT uid) MUST be 0!
+                    reg = (i % 2 == 0) ? "99999" : "-99999";
+                    uid = "";
+                } else if (i < 120) {
+                    // NULL reg with both non-NULL and NULL uid
+                    reg = "";
+                    uid = (i % 3 == 0) ? "" : String.valueOf(500_000L + (i % 10));
+                } else if (i < 200) {
+                    // Integer.MIN_VALUE and negative reg values
+                    reg = (i % 2 == 0) ? String.valueOf(Integer.MIN_VALUE) : String.valueOf(-(i % 7) - 1);
+                    uid = (i % 5 == 0) ? "" : String.valueOf(100_000L + (i % 15));
+                } else {
+                    // > 20,000 distinct (reg, uid) pairs with duplicates across chunks
+                    int r = i % 50;
+                    long u = 1_000_000_000L + (i % 25_000);
+                    reg = String.valueOf(r);
+                    uid = (i % 17 == 0) ? "" : String.valueOf(u);
+                }
+                int m1 = (i % 11) - 5;
+                double m2 = (i % 23) * 0.5;
+                sb.append(reg).append(',').append(uid).append(',').append(m1).append(',').append(m2).append('\n');
+            }
+            java.nio.file.Path csv = dir.resolve("cd_il.csv");
+            java.nio.file.Files.writeString(csv, sb);
+            db.loadCsv("cd_il", csv, ',', false);
+            st.execute("COPY cd_il FROM '" + csv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            String[] queries = {
+                    // Pure COUNT(DISTINCT uid) (CB_Q08 path)
+                    "SELECT reg, COUNT(DISTINCT uid) AS u FROM cd_il GROUP BY reg ORDER BY reg NULLS FIRST",
+                    // Duplicate COUNT(DISTINCT uid) columns
+                    "SELECT reg, COUNT(DISTINCT uid) AS u1, COUNT(DISTINCT uid) AS u2 FROM cd_il GROUP BY reg ORDER BY reg NULLS FIRST",
+                    // Mixed regular + distinct (CB_Q09 path)
+                    "SELECT reg, SUM(m1) AS sm1, COUNT(*) AS cnt, AVG(m2) AS am2, COUNT(DISTINCT uid) AS u FROM cd_il GROUP BY reg ORDER BY reg NULLS FIRST",
+                    // Empty filtered input
+                    "SELECT reg, COUNT(DISTINCT uid) AS u FROM cd_il WHERE reg = 7777777 GROUP BY reg"
+            };
+
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                }
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testSpillManagerRoundTripAllTypesAndNulls() throws Exception {
+        DataType[] types = {
+                DataType.INTEGER, DataType.DATE, DataType.BIGINT,
+                DataType.DOUBLE, DataType.BOOLEAN, DataType.VARCHAR
+        };
+        int rows = 5_000;
+        var src = new com.duckdbj.exec.ColumnarBuffer(types, rows);
+        int baseDate = DateUtil.parseDate("2021-03-15");
+        String[] sampleStrs = {"", "alpha", "héllo-wörld-🚀", "longer_value_0123456789_abcdef"};
+        for (int r = 0; r < rows; r++) {
+            if (r % 11 == 0) {
+                for (int c = 0; c < types.length; c++) src.setNull(c, r);
+            } else {
+                int iv = (r == 1) ? Integer.MIN_VALUE : ((r % 200) - 100);
+                int dt = baseDate + (r % 500) - 250;
+                long lv = (r == 2) ? Long.MIN_VALUE : ((long) r - 2500L) * 1_000_000L;
+                double dv = (r == 3) ? -0.0 : ((r % 97) - 48) * 0.25;
+                byte bv = (byte) (r & 1);
+                byte[] sb = sampleStrs[r % sampleStrs.length].getBytes(StandardCharsets.UTF_8);
+                src.intCols[0][r] = iv;
+                src.intCols[1][r] = dt;
+                src.longCols[2][r] = lv;
+                src.doubleCols[3][r] = dv;
+                src.boolCols[4][r] = bv;
+                src.appendStringRaw(5, r, sb, 0, sb.length);
+            }
+        }
+        src.rowCount = rows;
+
+        try (var ctx = new com.duckdbj.exec.ExecutionContext(2)) {
+            // 1. PartitionedSpillFile round-trip across 4 partitions
+            java.nio.file.Path partPath;
+            try (var pf = com.duckdbj.exec.SpillManager.createPartitioned(4, types, ctx)) {
+                partPath = pf.tempPath();
+                assertTrue(java.nio.file.Files.exists(partPath));
+                for (int p = 0; p < 4; p++) {
+                    if (p == 2) continue; // leave partition 2 empty
+                    int subCount = 1250;
+                    var sub = new com.duckdbj.exec.ColumnarBuffer(types, subCount);
+                    for (int i = 0; i < subCount; i++) {
+                        sub.appendRowFrom(src, p * subCount + i);
+                    }
+                    assertTrue(pf.appendPartition(p, sub) > 0);
+                }
+                assertTrue(pf.hasPartitionData(0));
+                assertFalse(pf.hasPartitionData(2));
+                assertTrue(ctx.totalSpilledBytes() > 0);
+
+                for (int p = 0; p < 4; p++) {
+                    final int part = p;
+                    int[] readTotal = {0};
+                    pf.readPartition(part, blk -> {
+                        for (int i = 0; i < blk.rowCount; i++) {
+                            int expectedRow = part * 1250 + readTotal[0] + i;
+                            assertBufferRowEquals(src, expectedRow, blk, i, types);
+                        }
+                        readTotal[0] += blk.rowCount;
+                    });
+                    assertEquals(p == 2 ? 0 : 1250, readTotal[0]);
+                }
+            }
+            assertFalse(java.nio.file.Files.exists(partPath), "PartitionedSpillFile must delete temp file on close()");
+
+            // 2. RunSpillFile round-trip with arbitrary permutation order[]
+            int[] order = new int[rows];
+            for (int i = 0; i < rows; i++) order[i] = rows - 1 - i; // reverse order
+            java.nio.file.Path runPath;
+            try (var rf = com.duckdbj.exec.SpillManager.createRunFile(types, ctx)) {
+                runPath = rf.tempPath();
+                var meta = rf.appendSortedRun(src, order, 0, rows);
+                assertEquals(rows, meta.rowCount());
+                var dst = new com.duckdbj.exec.ColumnarBuffer(types, 2048);
+                int seen = 0;
+                try (var reader = rf.openRunReader(meta)) {
+                    while (reader.nextBlock(dst)) {
+                        for (int i = 0; i < dst.rowCount; i++) {
+                            assertBufferRowEquals(src, order[seen + i], dst, i, types);
+                        }
+                        seen += dst.rowCount;
+                    }
+                }
+                assertEquals(rows, seen);
+            }
+            assertFalse(java.nio.file.Files.exists(runPath), "RunSpillFile must delete temp file on close()");
+        }
+    }
+
+    private static void assertBufferRowEquals(
+            com.duckdbj.exec.ColumnarBuffer exp, int er,
+            com.duckdbj.exec.ColumnarBuffer act, int ar, DataType[] types) {
+        for (int c = 0; c < types.length; c++) {
+            boolean ev = exp.isValid(c, er);
+            boolean av = act.isValid(c, ar);
+            assertEquals(ev, av, "Null mismatch at col=" + c + " expRow=" + er + " actRow=" + ar);
+            if (!ev) continue;
+            switch (types[c]) {
+                case INTEGER, DATE -> assertEquals(exp.intCols[c][er], act.intCols[c][ar]);
+                case BIGINT -> assertEquals(exp.longCols[c][er], act.longCols[c][ar]);
+                case DOUBLE -> assertEquals(
+                        Double.doubleToRawLongBits(exp.doubleCols[c][er]),
+                        Double.doubleToRawLongBits(act.doubleCols[c][ar]));
+                case BOOLEAN -> assertEquals(exp.boolCols[c][er], act.boolCols[c][ar]);
+                case VARCHAR -> {
+                    int el = exp.strLengths[c][er];
+                    int al = act.strLengths[c][ar];
+                    assertEquals(el, al);
+                    assertTrue(Arrays.equals(
+                            exp.strBytes[c], exp.strOffsets[c][er], exp.strOffsets[c][er] + el,
+                            act.strBytes[c], act.strOffsets[c][ar], act.strOffsets[c][ar] + al));
+                }
+            }
+        }
+    }
+
+    @Test
+    void testOutOfCoreExternalHashAggregateSpillParity() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_ooc_agg_r7_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddl = "CREATE TABLE ooc_agg (k1 INTEGER, k2 INTEGER, k3 INTEGER, ks VARCHAR, v1 DOUBLE, v2 BIGINT)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            StringBuilder sb = new StringBuilder(1 << 21);
+            for (int i = 0; i < 80_000; i++) {
+                int group = i % 40_000;
+                String k1 = (i % 41 == 0) ? "" : String.valueOf((group % 200) - 50);
+                String k2 = (i % 53 == 0) ? "" : String.valueOf((group / 200) % 20);
+                String k3 = (i % 67 == 0) ? "" : String.valueOf(group / 4000);
+                String ks = (i % 31 == 0) ? "" : (i % 7 == 0 ? "" : "STR_GROUP_" + (group % 500) + "_EXTRA_PADDING");
+                String v1 = (i % 17 == 0) ? "" : String.valueOf(((i % 101) - 50) * 0.25);
+                String v2 = (i % 23 == 0) ? "" : String.valueOf(((long) (i % 97) - 48L) * 100L);
+                sb.append(k1).append(',').append(k2).append(',').append(k3).append(',')
+                        .append(ks).append(',').append(v1).append(',').append(v2).append('\n');
+            }
+            java.nio.file.Path csv = dir.resolve("ooc_agg.csv");
+            java.nio.file.Files.writeString(csv, sb);
+            db.loadCsv("ooc_agg", csv, ',', false);
+            st.execute("COPY ooc_agg FROM '" + csv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // Force strict 3 MB memory limit -> 1 MB operator spill threshold
+            db.setMemoryLimitBytes(3L * 1024 * 1024);
+            db.resetSpillStats();
+
+            String[] queries = {
+                    // 1. 3-INT + SUM(DOUBLE) (OOC_AGG_30M shape)
+                    "SELECT k1, k2, k3, SUM(v1) AS sv FROM ooc_agg GROUP BY k1, k2, k3 "
+                            + "ORDER BY sv DESC NULLS LAST, k1 ASC NULLS FIRST, k2 ASC NULLS FIRST, k3 ASC NULLS FIRST LIMIT 50",
+                    // 2. 1-INT + SUM/COUNT/AVG (OOC_AGG_7_5M shape)
+                    "SELECT k1, SUM(v1) AS sv, COUNT(*) AS cnt, AVG(v1) AS av FROM ooc_agg GROUP BY k1 "
+                            + "ORDER BY k1 NULLS FIRST LIMIT 100",
+                    // 3. Multi-key with VARCHAR + NULLs (general/packed path)
+                    "SELECT k1, ks, SUM(v2) AS sv2, MIN(v1) AS mn, MAX(v1) AS mx, COUNT(v1) AS cv FROM ooc_agg "
+                            + "GROUP BY k1, ks ORDER BY k1 NULLS FIRST, ks NULLS FIRST LIMIT 100",
+                    // 4. Unbounded output (no LIMIT -> materializes via BufferSink)
+                    "SELECT k1, COUNT(*) AS cnt FROM ooc_agg GROUP BY k1 ORDER BY k1 NULLS FIRST"
+            };
+
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                }
+            }
+            assertTrue(db.totalSpilledBytes() > 0, "Expected external HashAggregate spill under 3 MB memory limit");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testOutOfCoreExternalMergeSortSpillParity() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_ooc_sort_r7_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddl = "CREATE TABLE ooc_sort (id INTEGER, k BIGINT, price DOUBLE, dt DATE, flag BOOLEAN, name VARCHAR)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            int baseDate = DateUtil.parseDate("2018-01-01");
+            Random rng = new Random(42);
+            StringBuilder sb = new StringBuilder(1 << 21);
+            for (int i = 0; i < 80_000; i++) {
+                String id = String.valueOf(i);
+                String k = (i % 19 == 0) ? "" : String.valueOf((long) (rng.nextInt(50_000) - 25_000) * 1000L);
+                String price = (i % 13 == 0) ? "" : String.valueOf((rng.nextInt(2000) - 1000) * 0.25);
+                String dt = (i % 23 == 0) ? "" : DateUtil.formatDate(baseDate + rng.nextInt(1500));
+                String flag = (i % 17 == 0) ? "" : String.valueOf((i & 1) == 0);
+                String name = (i % 11 == 0) ? "" : "ITEM_" + (rng.nextInt(4000)) + "_" + "z".repeat(i % 12);
+                sb.append(id).append(',').append(k).append(',').append(price).append(',')
+                        .append(dt).append(',').append(flag).append(',').append(name).append('\n');
+            }
+            java.nio.file.Path csv = dir.resolve("ooc_sort.csv");
+            java.nio.file.Files.writeString(csv, sb);
+            db.loadCsv("ooc_sort", csv, ',', false);
+            st.execute("COPY ooc_sort FROM '" + csv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            // Force strict 3 MB memory limit -> multiple sorted runs spilled to disk
+            db.setMemoryLimitBytes(3L * 1024 * 1024);
+            db.resetSpillStats();
+
+            String[] queries = {
+                    "SELECT id, price, dt, name FROM ooc_sort ORDER BY price DESC NULLS LAST, id ASC NULLS FIRST LIMIT 6000",
+                    "SELECT id, k, name FROM ooc_sort ORDER BY name ASC NULLS FIRST, k DESC NULLS LAST, id ASC NULLS FIRST LIMIT 5000 OFFSET 250",
+                    "SELECT id, flag, dt, price FROM ooc_sort ORDER BY flag ASC NULLS LAST, dt DESC NULLS FIRST, id ASC NULLS FIRST",
+                    "SELECT id, price FROM ooc_sort WHERE id = -99999999 ORDER BY price DESC"
+            };
+
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                }
+            }
+            assertTrue(db.totalSpilledBytes() > 0, "Expected external merge sort spill under 3 MB memory limit");
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
 }
+
+
 
 
 

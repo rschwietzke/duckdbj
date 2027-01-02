@@ -102,6 +102,31 @@ public final class FsstCodec {
         int outPos = 0;
         if (dst.length >= expectedOutLen + 8) {
             // Fast path: 8-byte trailing guard allows unconditional 1-instruction LONG_LE stores
+            while (pos + 4 <= end) {
+                int c0 = src[pos] & 0xFF;
+                int c1 = src[pos + 1] & 0xFF;
+                int c2 = src[pos + 2] & 0xFF;
+                int c3 = src[pos + 3] & 0xFF;
+                if (c0 != ESCAPE_CODE && c1 != ESCAPE_CODE && c2 != ESCAPE_CODE && c3 != ESCAPE_CODE) {
+                    LONG_LE.set(dst, outPos, symVal[c0]);
+                    outPos += symLen[c0];
+                    LONG_LE.set(dst, outPos, symVal[c1]);
+                    outPos += symLen[c1];
+                    LONG_LE.set(dst, outPos, symVal[c2]);
+                    outPos += symLen[c2];
+                    LONG_LE.set(dst, outPos, symVal[c3]);
+                    outPos += symLen[c3];
+                    pos += 4;
+                } else {
+                    pos++;
+                    if (c0 == ESCAPE_CODE) {
+                        dst[outPos++] = src[pos++];
+                    } else {
+                        LONG_LE.set(dst, outPos, symVal[c0]);
+                        outPos += symLen[c0];
+                    }
+                }
+            }
             while (pos < end) {
                 int code = src[pos++] & 0xFF;
                 if (code == ESCAPE_CODE) {

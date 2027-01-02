@@ -6,7 +6,13 @@ import com.duckdbj.vector.ColumnVector;
 import com.duckdbj.vector.DoubleColumnVector;
 import com.duckdbj.vector.IntColumnVector;
 import com.duckdbj.vector.LongColumnVector;
+import com.duckdbj.vector.SelectionVector;
 import com.duckdbj.vector.StringColumnVector;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.DoubleBuffer;
+import java.nio.IntBuffer;
+import java.nio.LongBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -40,6 +46,16 @@ public final class ColumnSegment {
     public final int[] dictCodes;
     public final byte[][] dictBytes;
     private volatile Map<ByteKey, Integer> dictLookup;
+
+    // Off-heap direct buffer backing (non-null only for pooled off-heap segments)
+    public final ByteBuffer offHeapBuf;
+    private final IntBuffer offHeapInts;
+    private final LongBuffer offHeapLongs;
+    private final DoubleBuffer offHeapDoubles;
+    private final IntBuffer offHeapStrLens;
+    private final LongBuffer offHeapNulls;
+    private final int offHeapStrOff;
+    private final int offHeapStrBytesLen;
 
     public static final class DecodeScratch {
         public int[] intBuf;
@@ -121,6 +137,19 @@ public final class ColumnSegment {
                           byte[] stringBytes, int[] stringOffsets, int[] stringLengths,
                           boolean isDictionaryEncoded, int[] dictCodes, byte[][] dictBytes,
                           Map<ByteKey, Integer> dictLookup) {
+        this(type, rowCount, zoneMap, nullBits, intData, longData, doubleData, boolData,
+                stringBytes, stringOffsets, stringLengths, isDictionaryEncoded, dictCodes, dictBytes,
+                dictLookup, null, null, null, null, null, null, 0, 0);
+    }
+
+    private ColumnSegment(DataType type, int rowCount, ZoneMap zoneMap, long[] nullBits,
+                          int[] intData, long[] longData, double[] doubleData, byte[] boolData,
+                          byte[] stringBytes, int[] stringOffsets, int[] stringLengths,
+                          boolean isDictionaryEncoded, int[] dictCodes, byte[][] dictBytes,
+                          Map<ByteKey, Integer> dictLookup,
+                          ByteBuffer offHeapBuf, IntBuffer offHeapInts, LongBuffer offHeapLongs,
+                          DoubleBuffer offHeapDoubles, IntBuffer offHeapStrLens, LongBuffer offHeapNulls,
+                          int offHeapStrOff, int offHeapStrBytesLen) {
         this.type = type;
         this.rowCount = rowCount;
         this.zoneMap = zoneMap;
@@ -136,6 +165,141 @@ public final class ColumnSegment {
         this.dictCodes = dictCodes;
         this.dictBytes = dictBytes;
         this.dictLookup = dictLookup;
+        this.offHeapBuf = offHeapBuf;
+        this.offHeapInts = offHeapInts;
+        this.offHeapLongs = offHeapLongs;
+        this.offHeapDoubles = offHeapDoubles;
+        this.offHeapStrLens = offHeapStrLens;
+        this.offHeapNulls = offHeapNulls;
+        this.offHeapStrOff = offHeapStrOff;
+        this.offHeapStrBytesLen = offHeapStrBytesLen;
+    }
+
+    public boolean isOffHeap() {
+        return offHeapBuf != null;
+    }
+
+    public boolean hasNulls() {
+        return nullBits != null || offHeapNulls != null;
+    }
+
+    private static long align8(long n) {
+        return (n + 7L) & ~7L;
+    }
+
+    /**
+     * Computes aligned native byte size required to store {@code src} off-heap.
+     * Returns {@code 0} for empty segments and {@code -1} if size exceeds int buffer capacity.
+     */
+    public static int requiredOffHeapBytes(ColumnSegment src) {
+        int n = src.rowCount;
+        if (n <= 0) {
+            return 0;
+        }
+        int nullWords = src.nullBits != null ? ((n + 63) >>> 6) : 0;
+        long total = (long) nullWords * 8L;
+        switch (src.type) {
+            case INTEGER, DATE -> total += align8((long) n * 4L);
+            case BIGINT, DOUBLE -> total += align8((long) n * 8L);
+            case BOOLEAN -> total += align8(n);
+            case VARCHAR -> {
+                if (src.isDictionaryEncoded) {
+                    total += align8((long) n * 4L);
+                } else {
+                    long usedStr = (src.stringOffsets != null && src.stringLengths != null)
+                            ? ((long) src.stringOffsets[n - 1] + (long) src.stringLengths[n - 1])
+                            : 0L;
+                    total += align8((long) n * 4L) + align8((long) n * 4L) + usedStr;
+                }
+            }
+        }
+        if (total <= 0 || total > Integer.MAX_VALUE - 64L) {
+            return -1;
+        }
+        return (int) total;
+    }
+
+    /**
+     * Copies {@code src} (which may be backed by reusable thread-local {@link DecodeScratch} arrays)
+     * into {@code directBuf} and returns an immutable off-heap {@link ColumnSegment}.
+     */
+    public static ColumnSegment copyToOffHeap(ColumnSegment src, ByteBuffer directBuf) {
+        int n = src.rowCount;
+        ByteOrder nativeOrder = ByteOrder.nativeOrder();
+        directBuf.order(nativeOrder);
+        int pos = 0;
+
+        IntBuffer ints = null;
+        LongBuffer longs = null;
+        DoubleBuffer doubles = null;
+        IntBuffer strLens = null;
+        LongBuffer nulls = null;
+        int strOff = 0;
+        int usedStrBytes = 0;
+
+        switch (src.type) {
+            case INTEGER, DATE -> {
+                int len = n * 4;
+                ints = directBuf.slice(pos, len).order(nativeOrder).asIntBuffer();
+                ints.put(0, src.intData, 0, n);
+                pos = (int) align8(pos + (long) len);
+            }
+            case BIGINT -> {
+                int len = n * 8;
+                longs = directBuf.slice(pos, len).order(nativeOrder).asLongBuffer();
+                longs.put(0, src.longData, 0, n);
+                pos += len;
+            }
+            case DOUBLE -> {
+                int len = n * 8;
+                doubles = directBuf.slice(pos, len).order(nativeOrder).asDoubleBuffer();
+                doubles.put(0, src.doubleData, 0, n);
+                pos += len;
+            }
+            case BOOLEAN -> {
+                directBuf.put(pos, src.boolData, 0, n);
+                pos = (int) align8(pos + (long) n);
+            }
+            case VARCHAR -> {
+                if (src.isDictionaryEncoded) {
+                    int len = n * 4;
+                    ints = directBuf.slice(pos, len).order(nativeOrder).asIntBuffer();
+                    ints.put(0, src.dictCodes, 0, n);
+                    pos = (int) align8(pos + (long) len);
+                } else {
+                    int len = n * 4;
+                    ints = directBuf.slice(pos, len).order(nativeOrder).asIntBuffer();
+                    ints.put(0, src.stringOffsets, 0, n);
+                    pos = (int) align8(pos + (long) len);
+                    strLens = directBuf.slice(pos, len).order(nativeOrder).asIntBuffer();
+                    strLens.put(0, src.stringLengths, 0, n);
+                    pos = (int) align8(pos + (long) len);
+                }
+            }
+        }
+
+        if (src.nullBits != null) {
+            int nullWords = (n + 63) >>> 6;
+            int nLen = nullWords * 8;
+            nulls = directBuf.slice(pos, nLen).order(nativeOrder).asLongBuffer();
+            nulls.put(0, src.nullBits, 0, nullWords);
+            pos += nLen;
+        }
+
+        if (src.type == DataType.VARCHAR && !src.isDictionaryEncoded) {
+            usedStrBytes = src.stringOffsets[n - 1] + src.stringLengths[n - 1];
+            strOff = pos;
+            if (usedStrBytes > 0) {
+                directBuf.put(strOff, src.stringBytes, 0, usedStrBytes);
+            }
+        }
+
+        return new ColumnSegment(
+                src.type, n, src.zoneMap, null,
+                null, null, null, null,
+                null, null, null,
+                src.isDictionaryEncoded, null, src.isDictionaryEncoded ? src.dictBytes : null, src.dictLookup,
+                directBuf, ints, longs, doubles, strLens, nulls, strOff, usedStrBytes);
     }
 
     public static ColumnSegment ofInt(DataType type, int[] data, int count, ZoneMap zm, long[] nullBits) {
@@ -171,7 +335,13 @@ public final class ColumnSegment {
     }
 
     public long estimatedBytes() {
-        long b = 144L + (nullBits != null ? 16L + (long) nullBits.length * 8L : 0L);
+        long nullBytes = 0L;
+        if (nullBits != null) {
+            nullBytes = 16L + (long) nullBits.length * 8L;
+        } else if (offHeapNulls != null) {
+            nullBytes = 16L + (long) ((rowCount + 63) >>> 6) * 8L;
+        }
+        long b = 144L + nullBytes;
         return b + switch (type) {
             case INTEGER, DATE -> 16L + (long) rowCount * 4L;
             case BIGINT -> 16L + (long) rowCount * 8L;
@@ -184,7 +354,16 @@ public final class ColumnSegment {
                     if (dictLookup != null) dBytes += (long) dictBytes.length * 64L;
                     yield dBytes;
                 } else {
-                    int byteLen = stringBytes != null ? stringBytes.length : 0;
+                    int byteLen;
+                    if (offHeapBuf != null) {
+                        byteLen = offHeapStrBytesLen;
+                    } else if (rowCount == 0 || stringBytes == null) {
+                        byteLen = 0;
+                    } else if (stringOffsets != null && stringLengths != null) {
+                        byteLen = Math.min(stringBytes.length, stringOffsets[rowCount - 1] + stringLengths[rowCount - 1]);
+                    } else {
+                        byteLen = stringBytes.length;
+                    }
                     yield 48L + byteLen + (long) rowCount * 8L;
                 }
             }
@@ -225,6 +404,10 @@ public final class ColumnSegment {
      * Reads [offset, offset + count) into the target ColumnVector.
      */
     public void readSlice(int offset, int count, ColumnVector dst) {
+        if (offHeapBuf != null) {
+            readSliceOffHeap(offset, count, dst);
+            return;
+        }
         switch (type) {
             case INTEGER, DATE -> {
                 IntColumnVector v = (IntColumnVector) dst;
@@ -256,23 +439,19 @@ public final class ColumnSegment {
                     v.dictSize = dictBytes.length;
                     v.ensureDictCodes(count);
                     System.arraycopy(dictCodes, offset, v.dictCodes, 0, count);
-                } else {
-                    int totalLen = 0;
-                    for (int i = 0; i < count; i++) {
-                        totalLen += stringLengths[offset + i];
-                    }
-                    v.ensureByteCapacity(totalLen);
-                    if (count > 0) {
-                        int baseOff = stringOffsets[offset];
-                        int endIdx = offset + count - 1;
-                        int sliceLen = (stringOffsets[endIdx] + stringLengths[endIdx]) - baseOff;
+                } else if (count > 0) {
+                    int baseOff = stringOffsets[offset];
+                    int endIdx = offset + count - 1;
+                    int sliceLen = (stringOffsets[endIdx] + stringLengths[endIdx]) - baseOff;
+                    v.ensureByteCapacity(sliceLen);
+                    if (sliceLen > 0) {
                         System.arraycopy(stringBytes, baseOff, v.bytes, 0, sliceLen);
-                        for (int i = 0; i < count; i++) {
-                            v.offsets[i] = stringOffsets[offset + i] - baseOff;
-                            v.lengths[i] = stringLengths[offset + i];
-                        }
-                        v.bytesUsed = sliceLen;
                     }
+                    for (int i = 0; i < count; i++) {
+                        v.offsets[i] = stringOffsets[offset + i] - baseOff;
+                        v.lengths[i] = stringLengths[offset + i];
+                    }
+                    v.bytesUsed = sliceLen;
                 }
             }
         }
@@ -288,6 +467,171 @@ public final class ColumnSegment {
                 } else {
                     dst.validity.setNull(i, count);
                 }
+            }
+        }
+    }
+
+    private void readSliceOffHeap(int offset, int count, ColumnVector dst) {
+        switch (type) {
+            case INTEGER, DATE -> {
+                IntColumnVector v = (IntColumnVector) dst;
+                v.ensureCapacity(count);
+                if (count > 0) offHeapInts.get(offset, v.data, 0, count);
+            }
+            case BIGINT -> {
+                LongColumnVector v = (LongColumnVector) dst;
+                v.ensureCapacity(count);
+                if (count > 0) offHeapLongs.get(offset, v.data, 0, count);
+            }
+            case DOUBLE -> {
+                DoubleColumnVector v = (DoubleColumnVector) dst;
+                v.ensureCapacity(count);
+                if (count > 0) offHeapDoubles.get(offset, v.data, 0, count);
+            }
+            case BOOLEAN -> {
+                BooleanColumnVector v = (BooleanColumnVector) dst;
+                v.ensureCapacity(count);
+                if (count > 0) offHeapBuf.get(offset, v.data, 0, count);
+            }
+            case VARCHAR -> {
+                StringColumnVector v = (StringColumnVector) dst;
+                v.reset();
+                v.ensureCapacity(count);
+                if (isDictionaryEncoded) {
+                    v.isDictionaryEncoded = true;
+                    v.dictValues = dictBytes;
+                    v.dictSize = dictBytes.length;
+                    v.ensureDictCodes(count);
+                    if (count > 0) offHeapInts.get(offset, v.dictCodes, 0, count);
+                } else if (count > 0) {
+                    offHeapInts.get(offset, v.offsets, 0, count);
+                    offHeapStrLens.get(offset, v.lengths, 0, count);
+                    int baseOff = v.offsets[0];
+                    int sliceLen = (v.offsets[count - 1] + v.lengths[count - 1]) - baseOff;
+                    v.ensureByteCapacity(sliceLen);
+                    if (sliceLen > 0) {
+                        offHeapBuf.get(offHeapStrOff + baseOff, v.bytes, 0, sliceLen);
+                    }
+                    if (baseOff != 0) {
+                        for (int i = 0; i < count; i++) {
+                            v.offsets[i] -= baseOff;
+                        }
+                    }
+                    v.bytesUsed = sliceLen;
+                }
+            }
+        }
+        if (offHeapNulls == null) {
+            dst.validity.resetAllValid();
+        } else {
+            dst.validity.ensureAllocated(count);
+            int curWord = -1;
+            long w = 0L;
+            for (int i = 0; i < count; i++) {
+                int abs = offset + i;
+                int wi = abs >>> 6;
+                if (wi != curWord) {
+                    curWord = wi;
+                    w = offHeapNulls.get(wi);
+                }
+                if ((w & (1L << (abs & 63))) != 0) {
+                    dst.validity.setValid(i);
+                } else {
+                    dst.validity.setNull(i, count);
+                }
+            }
+        }
+    }
+
+    /**
+     * Sparse selective gather for non-null fixed-width primitive columns when {@code sel.size} is small.
+     * Returns {@code false} if unsupported (caller falls back to {@link #readSlice}).
+     */
+    public boolean readSelected(int offset, SelectionVector sel, ColumnVector dst) {
+        if (hasNulls()) {
+            return false;
+        }
+        int sz = sel.size;
+        int[] idx = sel.indices;
+        switch (type) {
+            case INTEGER, DATE -> {
+                IntColumnVector v = (IntColumnVector) dst;
+                int[] d = v.data;
+                if (offHeapBuf != null) {
+                    IntBuffer src = offHeapInts;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src.get(offset + r);
+                    }
+                } else {
+                    int[] src = intData;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src[offset + r];
+                    }
+                }
+                dst.validity.resetAllValid();
+                return true;
+            }
+            case BIGINT -> {
+                LongColumnVector v = (LongColumnVector) dst;
+                long[] d = v.data;
+                if (offHeapBuf != null) {
+                    LongBuffer src = offHeapLongs;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src.get(offset + r);
+                    }
+                } else {
+                    long[] src = longData;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src[offset + r];
+                    }
+                }
+                dst.validity.resetAllValid();
+                return true;
+            }
+            case DOUBLE -> {
+                DoubleColumnVector v = (DoubleColumnVector) dst;
+                double[] d = v.data;
+                if (offHeapBuf != null) {
+                    DoubleBuffer src = offHeapDoubles;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src.get(offset + r);
+                    }
+                } else {
+                    double[] src = doubleData;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src[offset + r];
+                    }
+                }
+                dst.validity.resetAllValid();
+                return true;
+            }
+            case BOOLEAN -> {
+                BooleanColumnVector v = (BooleanColumnVector) dst;
+                byte[] d = v.data;
+                if (offHeapBuf != null) {
+                    ByteBuffer src = offHeapBuf;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src.get(offset + r);
+                    }
+                } else {
+                    byte[] src = boolData;
+                    for (int i = 0; i < sz; i++) {
+                        int r = idx[i];
+                        d[r] = src[offset + r];
+                    }
+                }
+                dst.validity.resetAllValid();
+                return true;
+            }
+            default -> {
+                return false;
             }
         }
     }

@@ -48,6 +48,17 @@ public final class DistinctHashAggregateSink {
         return true;
     }
 
+    public static boolean isDirectCountDistinctIntKeyEligible(
+            int gCount, DataType[] groupTypes, List<BoundExpr.AggSpec> rollupAggs) {
+        if (gCount != 1 || groupTypes.length < 1) return false;
+        if (groupTypes[0] != DataType.INTEGER && groupTypes[0] != DataType.DATE) return false;
+        if (rollupAggs.isEmpty()) return false;
+        for (int i = 0; i < rollupAggs.size(); i++) {
+            if (rollupAggs.get(i).func() != BoundExpr.AggSpec.AggFunc.COUNT) return false;
+        }
+        return true;
+    }
+
     private static final class DistinctGroup {
         final int distinctCol;
         final DataType distinctType;
@@ -96,12 +107,12 @@ public final class DistinctHashAggregateSink {
         List<DistinctGroup> distGroups = new ArrayList<>(distMap.values());
         int[] s2Groups = new int[gCount];
         for (int g = 0; g < gCount; g++) s2Groups[g] = g;
+        DataType[] groupTypes = new DataType[gCount];
+        for (int g = 0; g < gCount; g++) groupTypes[g] = inputTypes[groupKeyCols[g]];
 
         // Fast case: purely distinct aggregates over a single distinct column (e.g. CB_Q04, CB_Q08, H2O_CD_*)
         if (regAggs.isEmpty() && distGroups.size() == 1) {
             DistinctGroup dg = distGroups.get(0);
-            DataType[] groupTypes = new DataType[gCount];
-            for (int g = 0; g < gCount; g++) groupTypes[g] = inputTypes[groupKeyCols[g]];
             if (isFastCountDistinctVarcharEligible(gCount, groupTypes, true, 1, dg.distinctType, dg.rollupAggs)) {
                 CountDistinctVarcharSink fastSink = new CountDistinctVarcharSink(
                         gCount == 1 ? groupKeyCols[0] : -1, dg.distinctCol, dg.outCols, outputTypes);
@@ -113,6 +124,14 @@ public final class DistinctHashAggregateSink {
 
             HashAggregateSink distSink = new HashAggregateSink(inputTypes, distKeys, List.of(), distTypes);
             PipelineExecutor.execute(source, operators, distSink, ctx);
+
+            if (isDirectCountDistinctIntKeyEligible(gCount, groupTypes, dg.rollupAggs)) {
+                ColumnarBuffer direct = distSink.rollupCountDistinctFirstIntKey(
+                        outputTypes, dg.rollupAggs.size(), ctx);
+                if (direct != null) {
+                    return new PhysicalPlanner.BufferSource(direct);
+                }
+            }
 
             HashAggregateSink rollupSink = new HashAggregateSink(distTypes, s2Groups, dg.rollupAggs, outputTypes);
             PipelineExecutor.execute(distSink.outputSource(), List.of(), rollupSink, ctx);
@@ -163,10 +182,16 @@ public final class DistinctHashAggregateSink {
             for (int g = 0; g < gCount; g++) rollupOutTypes[g] = outputTypes[g];
             for (int i = 0; i < daCount; i++) rollupOutTypes[gCount + i] = dg.rollupAggs.get(i).outputType();
 
-            HashAggregateSink rollupSink = new HashAggregateSink(
-                    distKeyTypes[d], s2Groups, dg.rollupAggs, rollupOutTypes);
-            PipelineExecutor.execute(distSinks[d].outputSource(), List.of(), rollupSink, ctx);
-            ColumnarBuffer distBuf = rollupSink.outputBuffer();
+            ColumnarBuffer distBuf = null;
+            if (isDirectCountDistinctIntKeyEligible(gCount, groupTypes, dg.rollupAggs)) {
+                distBuf = distSinks[d].rollupCountDistinctFirstIntKey(rollupOutTypes, daCount, ctx);
+            }
+            if (distBuf == null) {
+                HashAggregateSink rollupSink = new HashAggregateSink(
+                        distKeyTypes[d], s2Groups, dg.rollupAggs, rollupOutTypes);
+                PipelineExecutor.execute(distSinks[d].outputSource(), List.of(), rollupSink, ctx);
+                distBuf = rollupSink.outputBuffer();
+            }
 
             if (gCount == 0) {
                 for (int i = 0; i < daCount; i++) {
