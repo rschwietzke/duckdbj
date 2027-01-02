@@ -3191,6 +3191,153 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testRadixSortAllEdgeCasesParity() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_radix_r9_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddl = "CREATE TABLE radix_edge_r9 (id INTEGER, iv INTEGER, lv BIGINT, dv DOUBLE, dt DATE)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            int baseDate = DateUtil.parseDate("1970-01-01");
+            int maxDateDays = DateUtil.parseDate("2030-12-31") - baseDate;
+            int[] intEdges = {Integer.MIN_VALUE, -1, 0, 1, Integer.MAX_VALUE};
+            long[] longEdges = {Long.MIN_VALUE, -1L, 0L, 1L, Long.MAX_VALUE};
+            double[] dblEdges = {-1e100, -1.5, -0.0, 0.0, 1e100};
+
+            Random rng = new Random(2027);
+            StringBuilder sb = new StringBuilder(1 << 21);
+            for (int i = 0; i < 20_000; i++) {
+                int iv = (i % 50 == 0) ? intEdges[(i / 50) % intEdges.length] : (rng.nextInt(1000) - 500);
+                long lv = (i % 50 == 1) ? longEdges[(i / 50) % longEdges.length] : ((long) (rng.nextInt(2000) - 1000) * 1_000_000L);
+                String dvStr;
+                if (i % 50 == 2) {
+                    dvStr = String.valueOf(dblEdges[(i / 50) % dblEdges.length]);
+                } else {
+                    dvStr = String.valueOf(1000.0 + (rng.nextInt(50) * 0.001));
+                }
+                String dt = DateUtil.formatDate(baseDate + rng.nextInt(maxDateDays));
+                sb.append(i).append(',').append(iv).append(',').append(lv).append(',')
+                        .append(dvStr).append(',').append(dt).append('\n');
+            }
+            java.nio.file.Path csv = dir.resolve("radix_edge_r9.csv");
+            java.nio.file.Files.writeString(csv, sb);
+            db.loadCsv("radix_edge_r9", csv, ',', false);
+            st.execute("COPY radix_edge_r9 FROM '" + csv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            String[] queries = {
+                    "SELECT id, dv FROM radix_edge_r9 ORDER BY dv DESC, id ASC",
+                    "SELECT id, dv FROM radix_edge_r9 ORDER BY dv ASC, id DESC",
+                    "SELECT id, iv FROM radix_edge_r9 ORDER BY iv ASC, id DESC",
+                    "SELECT id, iv FROM radix_edge_r9 ORDER BY iv DESC, id ASC",
+                    "SELECT id, lv FROM radix_edge_r9 ORDER BY lv ASC, id ASC",
+                    "SELECT id, lv FROM radix_edge_r9 ORDER BY lv DESC, id DESC",
+                    "SELECT id, dt FROM radix_edge_r9 ORDER BY dt DESC, id ASC"
+            };
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    QueryResult actual = db.query(sql);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                }
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testExternalSortTruncatedRunSpillAndUnboundedParity() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_sort_r9_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddl = "CREATE TABLE ooc_sort_r9 (id INTEGER, grp INTEGER, price DOUBLE, dt DATE, name VARCHAR)";
+            db.execute(ddl);
+            st.execute(ddl);
+
+            int baseDate = DateUtil.parseDate("2018-01-01");
+            Random rng = new Random(9001);
+            StringBuilder sb = new StringBuilder(1 << 22);
+            for (int i = 0; i < 100_000; i++) {
+                int grp = i % 3;
+                double price = 1000.0 + (rng.nextInt(50_000) * 0.001);
+                String dt = DateUtil.formatDate(baseDate + rng.nextInt(1500));
+                String name = "ROW_" + (i % 1000) + "_" + "x".repeat(i % 16);
+                sb.append(i).append(',').append(grp).append(',').append(price).append(',')
+                        .append(dt).append(',').append(name).append('\n');
+            }
+            java.nio.file.Path csv = dir.resolve("ooc_sort_r9.csv");
+            java.nio.file.Files.writeString(csv, sb);
+            db.loadCsv("ooc_sort_r9", csv, ',', false);
+            st.execute("COPY ooc_sort_r9 FROM '" + csv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            java.nio.file.Path tmpDir = java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
+            java.util.Set<java.nio.file.Path> beforeSpill = new java.util.HashSet<>();
+            try (var ds = java.nio.file.Files.newDirectoryStream(tmpDir, "duckdbj_spill_*")) {
+                for (var p : ds) beforeSpill.add(p.getFileName());
+            }
+
+            db.setMemoryLimitBytes(3L * 1024 * 1024);
+
+            // Query 1: bounded LIMIT (run T=4 first to measure truncated run spill bytes)
+            String q1 = "SELECT id, grp, price, dt, name FROM ooc_sort_r9 ORDER BY price DESC, id ASC LIMIT 5000 OFFSET 200";
+            var exp1 = DuckDbCrossCheckTest.runDuckDb(conn, q1);
+            db.resetSpillStats();
+            db.setThreads(4);
+            db.setSimdEnabled(true);
+            QueryResult act1t4 = db.query(q1);
+            long spilledBounded = db.totalSpilledBytes();
+            DuckDbCrossCheckTest.assertResultsMatch(q1 + " [T=4]", exp1, act1t4);
+            assertTrue(spilledBounded > 0, "Expected external sort spill under 3 MB memory limit");
+            assertTrue(spilledBounded < 2_500_000L,
+                    "Expected truncated runs to spill < 2.5 MB, got " + spilledBounded + " bytes");
+
+            db.setThreads(1);
+            DuckDbCrossCheckTest.assertResultsMatch(q1 + " [T=1]", exp1, db.query(q1));
+
+            // Query 2: heavily skewed key-0 bounded LIMIT (only 3 distinct grp values)
+            String q2 = "SELECT id, grp, price, name FROM ooc_sort_r9 ORDER BY grp ASC, id DESC LIMIT 4000 OFFSET 100";
+            var exp2 = DuckDbCrossCheckTest.runDuckDb(conn, q2);
+            for (int t : new int[]{1, 4}) {
+                db.setThreads(t);
+                DuckDbCrossCheckTest.assertResultsMatch(q2 + " [T=" + t + "]", exp2, db.query(q2));
+            }
+
+            // Query 3: unbounded full external merge sort (no LIMIT)
+            String q3 = "SELECT id, price, dt FROM ooc_sort_r9 ORDER BY price ASC, id ASC";
+            var exp3 = DuckDbCrossCheckTest.runDuckDb(conn, q3);
+            db.resetSpillStats();
+            for (int t : new int[]{1, 4}) {
+                db.setThreads(t);
+                DuckDbCrossCheckTest.assertResultsMatch(q3 + " [T=" + t + "]", exp3, db.query(q3));
+            }
+            assertTrue(db.totalSpilledBytes() > 0, "Expected unbounded external sort spill under 3 MB memory limit");
+
+            java.util.List<java.nio.file.Path> leaked = new java.util.ArrayList<>();
+            try (var ds = java.nio.file.Files.newDirectoryStream(tmpDir, "duckdbj_spill_*")) {
+                for (var p : ds) {
+                    if (!beforeSpill.contains(p.getFileName())) leaked.add(p);
+                }
+            }
+            assertTrue(leaked.isEmpty(), "Spill files leaked: " + leaked);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
 }
 
 

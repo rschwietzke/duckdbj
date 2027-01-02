@@ -28,12 +28,12 @@ import java.util.function.Consumer;
 public final class SpillManager {
     private static final int IO_BUF_BYTES = 65536;
     private static final int MAX_TLS_BUF_BYTES = 2 * 1024 * 1024;
-    private static final int SORT_BLOCK_ROWS = VectorConstants.STANDARD_VECTOR_SIZE;
+    private static final int SORT_BLOCK_ROWS = 4096;
     private static final ThreadLocal<ByteBuffer> TLS_IO_BUF = new ThreadLocal<>();
 
     private SpillManager() {}
 
-    public record RunMeta(long offset, long length, int rowCount) {}
+    public record RunMeta(List<long[]> blocks, long totalBytes, int rowCount) {}
 
     private static ByteBuffer acquireTlsBuffer(int needed) {
         ByteBuffer buf = TLS_IO_BUF.get();
@@ -718,15 +718,136 @@ public final class SpillManager {
         }
     }
 
+    private static int encodedOrderedSliceSize(ColumnarBuffer buf, DataType[] types,
+                                               int[] order, int start, int n) {
+        int size = 4; // n
+        if (n == 0) return size;
+        int nullWords = (n + 63) >>> 6;
+        for (int c = 0; c < types.length; c++) {
+            size += 1; // hasNulls
+            long[] srcNb = buf.nullBits[c];
+            if (srcNb != null) {
+                size += 4 + (nullWords << 3);
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> size += n << 2;
+                case BIGINT, DOUBLE -> size += n << 3;
+                case BOOLEAN -> size += n;
+                case VARCHAR -> {
+                    int[] sl = buf.strLengths[c];
+                    int totalBytes = 0;
+                    if (srcNb == null) {
+                        for (int i = 0; i < n; i++) totalBytes += sl[order[start + i]];
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = order[start + i];
+                            if ((srcNb[r >>> 6] & (1L << (r & 63))) != 0) totalBytes += sl[r];
+                        }
+                    }
+                    size += (n << 2) + 4 + totalBytes;
+                }
+            }
+        }
+        return size;
+    }
+
+    private static void encodeOrderedSlice(ColumnarBuffer buf, DataType[] types,
+                                           int[] order, int start, int n, ByteBuffer out) {
+        out.putInt(n);
+        if (n == 0) return;
+        int nullWords = (n + 63) >>> 6;
+        for (int c = 0; c < types.length; c++) {
+            long[] srcNb = buf.nullBits[c];
+            if (srcNb != null) {
+                out.put((byte) 1);
+                out.putInt(nullWords);
+                long word = -1L;
+                int wi = 0;
+                for (int i = 0; i < n; i++) {
+                    int r = order[start + i];
+                    if ((srcNb[r >>> 6] & (1L << (r & 63))) == 0) {
+                        word &= ~(1L << (i & 63));
+                    }
+                    if ((i & 63) == 63) {
+                        out.putLong(word);
+                        word = -1L;
+                        wi++;
+                    }
+                }
+                if (wi < nullWords) {
+                    out.putLong(word);
+                }
+            } else {
+                out.put((byte) 0);
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    int[] arr = buf.intCols[c];
+                    for (int i = 0; i < n; i++) out.putInt(arr[order[start + i]]);
+                }
+                case BIGINT -> {
+                    long[] arr = buf.longCols[c];
+                    for (int i = 0; i < n; i++) out.putLong(arr[order[start + i]]);
+                }
+                case DOUBLE -> {
+                    double[] arr = buf.doubleCols[c];
+                    for (int i = 0; i < n; i++) out.putDouble(arr[order[start + i]]);
+                }
+                case BOOLEAN -> {
+                    byte[] arr = buf.boolCols[c];
+                    for (int i = 0; i < n; i++) out.put(arr[order[start + i]]);
+                }
+                case VARCHAR -> {
+                    int[] sl = buf.strLengths[c];
+                    int[] so = buf.strOffsets[c];
+                    byte[] sb = buf.strBytes[c];
+                    int totalBytes = 0;
+                    if (srcNb == null) {
+                        for (int i = 0; i < n; i++) {
+                            int len = sl[order[start + i]];
+                            out.putInt(len);
+                            totalBytes += len;
+                        }
+                        out.putInt(totalBytes);
+                        if (totalBytes > 0) {
+                            for (int i = 0; i < n; i++) {
+                                int r = order[start + i];
+                                int len = sl[r];
+                                if (len > 0) out.put(sb, so[r], len);
+                            }
+                        }
+                    } else {
+                        for (int i = 0; i < n; i++) {
+                            int r = order[start + i];
+                            int len = ((srcNb[r >>> 6] & (1L << (r & 63))) != 0) ? sl[r] : 0;
+                            out.putInt(len);
+                            totalBytes += len;
+                        }
+                        out.putInt(totalBytes);
+                        if (totalBytes > 0) {
+                            for (int i = 0; i < n; i++) {
+                                int r = order[start + i];
+                                if ((srcNb[r >>> 6] & (1L << (r & 63))) != 0) {
+                                    int len = sl[r];
+                                    if (len > 0) out.put(sb, so[r], len);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     public static final class RunSpillFile implements AutoCloseable {
         private final DataType[] types;
         private final Path tempPath;
         private final FileChannel ch;
         private final ExecutionContext ctx;
         private final List<RunMeta> runs = new ArrayList<>();
-        private final ByteBuffer writeBuf = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
+        private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
         private long writePos;
-        private boolean closed;
+        private volatile boolean closed;
 
         RunSpillFile(DataType[] types, Path tempPath, FileChannel ch, ExecutionContext ctx) {
             this.types = types;
@@ -743,22 +864,44 @@ public final class SpillManager {
             return new ArrayList<>(runs);
         }
 
-        public synchronized RunMeta appendSortedRun(ColumnarBuffer buf, int[] order, int start, int count) {
-            if (closed) throw new IllegalStateException("RunSpillFile already closed");
-            long runStart = writePos;
+        public RunMeta appendSortedRun(ColumnarBuffer buf, int[] order, int start, int count) {
+            List<long[]> blocks = new ArrayList<>((count + SORT_BLOCK_ROWS - 1) / SORT_BLOCK_ROWS);
+            long totalWritten = 0L;
+            int off = 0;
             try {
-                PosWriter w = new PosWriter(ch, runStart, writeBuf);
-                int off = 0;
                 while (off < count) {
                     int blk = Math.min(SORT_BLOCK_ROWS, count - off);
-                    writeOrderedSlice(w, buf, types, order, start + off, blk);
+                    int len = encodedOrderedSliceSize(buf, types, order, start + off, blk);
+                    ByteBuffer bb = acquireTlsBuffer(len);
+                    encodeOrderedSlice(buf, types, order, start + off, blk, bb);
+                    bb.flip();
+
+                    rwLock.readLock().lock();
+                    try {
+                        long blockStart;
+                        synchronized (this) {
+                            if (closed) throw new IllegalStateException("RunSpillFile already closed");
+                            blockStart = writePos;
+                            writePos += len;
+                        }
+                        long pos = blockStart;
+                        while (bb.hasRemaining()) {
+                            int n = ch.write(bb, pos);
+                            pos += n;
+                        }
+                        blocks.add(new long[]{blockStart, len});
+                        totalWritten += len;
+                    } finally {
+                        rwLock.readLock().unlock();
+                    }
                     off += blk;
                 }
-                long written = w.flush();
-                RunMeta meta = new RunMeta(runStart, written, count);
-                runs.add(meta);
-                writePos = runStart + written;
-                if (ctx != null) ctx.recordSpillBytes(written);
+                RunMeta meta = new RunMeta(blocks, totalWritten, count);
+                synchronized (this) {
+                    if (closed) throw new IllegalStateException("RunSpillFile already closed");
+                    runs.add(meta);
+                }
+                if (ctx != null) ctx.recordSpillBytes(totalWritten);
                 return meta;
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed spilling sorted run", e);
@@ -766,43 +909,73 @@ public final class SpillManager {
         }
 
         public RunChunkReader openRunReader(RunMeta run) {
-            return new RunChunkReader(ch, types, run.offset(), run.offset() + run.length());
+            return new RunChunkReader(ch, rwLock, types, run.blocks());
         }
 
         @Override
-        public synchronized void close() {
-            if (closed) return;
-            closed = true;
+        public void close() {
+            rwLock.writeLock().lock();
             try {
-                ch.close();
-            } catch (IOException ignored) {
-            } finally {
+                if (closed) return;
+                closed = true;
                 try {
-                    Files.deleteIfExists(tempPath);
+                    ch.close();
                 } catch (IOException ignored) {
+                } finally {
+                    try {
+                        Files.deleteIfExists(tempPath);
+                    } catch (IOException ignored) {
+                    }
                 }
+            } finally {
+                rwLock.writeLock().unlock();
             }
         }
     }
 
     public static final class RunChunkReader implements AutoCloseable {
+        private final FileChannel ch;
+        private final ReentrantReadWriteLock rwLock;
         private final DataType[] types;
-        private final PosReader reader;
+        private final List<long[]> blocks;
+        private int blockIdx;
+        private ByteBuffer readBuf = ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN);
 
-        RunChunkReader(FileChannel ch, DataType[] types, long startPos, long endPos) {
+        RunChunkReader(FileChannel ch, ReentrantReadWriteLock rwLock, DataType[] types, List<long[]> blocks) {
+            this.ch = ch;
+            this.rwLock = rwLock;
             this.types = types;
-            this.reader = new PosReader(ch, startPos, endPos, ByteBuffer.allocate(IO_BUF_BYTES).order(ByteOrder.LITTLE_ENDIAN));
+            this.blocks = blocks;
         }
 
         public boolean nextBlock(ColumnarBuffer dst) {
-            if (!reader.hasMore()) {
+            if (blockIdx >= blocks.size()) {
                 return false;
             }
+            long[] blk = blocks.get(blockIdx++);
+            long off = blk[0];
+            int len = (int) blk[1];
+            rwLock.readLock().lock();
             try {
-                readBlockInto(reader, dst, types);
+                if (readBuf.capacity() < len) {
+                    readBuf = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN);
+                }
+                readBuf.clear().limit(len);
+                long pos = off;
+                while (readBuf.hasRemaining()) {
+                    int n = ch.read(readBuf, pos);
+                    if (n < 0) {
+                        throw new IOException("Unexpected EOF reading sorted run block at offset " + pos);
+                    }
+                    pos += n;
+                }
+                readBuf.flip();
+                decodeBlock(readBuf, dst, types);
                 return dst.rowCount > 0;
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed reading sorted run block", e);
+            } finally {
+                rwLock.readLock().unlock();
             }
         }
 

@@ -43,22 +43,53 @@ public final class SortSink {
         return 0;
     }
 
+    static int sortableIntKey(int v, boolean asc) {
+        int u = v ^ Integer.MIN_VALUE;
+        return asc ? u : ~u;
+    }
+
+    static long sortableLongKey(long v, boolean asc) {
+        long u = v ^ Long.MIN_VALUE;
+        return asc ? u : ~u;
+    }
+
+    static long sortableDoubleKey(double d, boolean asc) {
+        if (d == 0.0) d = 0.0; // normalize -0.0 -> +0.0 to match DuckDB SQL ordering
+        long b = Double.doubleToLongBits(d);
+        long u = (b < 0) ? ~b : (b ^ Long.MIN_VALUE);
+        return asc ? u : ~u;
+    }
+
     private static RowComparator buildComparator(ColumnarBuffer input, BoundExpr.SortKey[] keys) {
-        BoundExpr.SortKey k0 = keys[0];
+        return buildComparatorFrom(input, keys, 0);
+    }
+
+    private static RowComparator buildComparatorFrom(ColumnarBuffer input, BoundExpr.SortKey[] keys, int startIdx) {
+        if (startIdx >= keys.length) {
+            return (a, b) -> 0;
+        }
+        BoundExpr.SortKey k0 = keys[startIdx];
         int c0 = k0.colIndex();
         boolean asc0 = k0.ascending();
         if (input.nullBits[c0] == null) {
-            boolean hasTieBreak = keys.length > 1;
+            boolean hasTieBreak = (startIdx + 1) < keys.length;
             switch (input.types[c0]) {
                 case DOUBLE -> {
                     double[] d0 = input.doubleCols[c0];
                     if (!hasTieBreak) {
-                        return asc0 ? (a, b) -> Double.compare(d0[a], d0[b])
-                                    : (a, b) -> Double.compare(d0[b], d0[a]);
+                        return asc0
+                                ? (a, b) -> Double.compare(d0[a] == 0.0 ? 0.0 : d0[a], d0[b] == 0.0 ? 0.0 : d0[b])
+                                : (a, b) -> Double.compare(d0[b] == 0.0 ? 0.0 : d0[b], d0[a] == 0.0 ? 0.0 : d0[a]);
                     }
                     return asc0
-                            ? (a, b) -> { int c = Double.compare(d0[a], d0[b]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); }
-                            : (a, b) -> { int c = Double.compare(d0[b], d0[a]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); };
+                            ? (a, b) -> {
+                                int c = Double.compare(d0[a] == 0.0 ? 0.0 : d0[a], d0[b] == 0.0 ? 0.0 : d0[b]);
+                                return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b);
+                            }
+                            : (a, b) -> {
+                                int c = Double.compare(d0[b] == 0.0 ? 0.0 : d0[b], d0[a] == 0.0 ? 0.0 : d0[a]);
+                                return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b);
+                            };
                 }
                 case INTEGER, DATE -> {
                     int[] i0 = input.intCols[c0];
@@ -67,8 +98,8 @@ public final class SortSink {
                                     : (a, b) -> Integer.compare(i0[b], i0[a]);
                     }
                     return asc0
-                            ? (a, b) -> { int c = Integer.compare(i0[a], i0[b]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); }
-                            : (a, b) -> { int c = Integer.compare(i0[b], i0[a]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); };
+                            ? (a, b) -> { int c = Integer.compare(i0[a], i0[b]); return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b); }
+                            : (a, b) -> { int c = Integer.compare(i0[b], i0[a]); return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b); };
                 }
                 case BIGINT -> {
                     long[] l0 = input.longCols[c0];
@@ -77,16 +108,18 @@ public final class SortSink {
                                     : (a, b) -> Long.compare(l0[b], l0[a]);
                     }
                     return asc0
-                            ? (a, b) -> { int c = Long.compare(l0[a], l0[b]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); }
-                            : (a, b) -> { int c = Long.compare(l0[b], l0[a]); return c != 0 ? c : compareFrom(input, keys, 1, a, b); };
+                            ? (a, b) -> { int c = Long.compare(l0[a], l0[b]); return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b); }
+                            : (a, b) -> { int c = Long.compare(l0[b], l0[a]); return c != 0 ? c : compareFrom(input, keys, startIdx + 1, a, b); };
                 }
                 default -> {}
             }
         }
-        return (a, b) -> compareAllKeys(input, keys, a, b);
+        return startIdx == 0
+                ? (a, b) -> compareAllKeys(input, keys, a, b)
+                : (a, b) -> compareFrom(input, keys, startIdx, a, b);
     }
 
-    /** Stable primitive O(n log n) merge sort on row indices with zero Integer boxing. */
+    /** Stable primitive O(n log n) merge sort (or 11-bit LSD radix sort for large non-null numeric/date key0). */
     static void sortIndices(int[] order, int len, ColumnarBuffer input, List<BoundExpr.SortKey> keyList) {
         sortIndices(order, len, input, keyList, null);
     }
@@ -94,6 +127,16 @@ public final class SortSink {
     static void sortIndices(int[] order, int len, ColumnarBuffer input, List<BoundExpr.SortKey> keyList, ExecutionContext ctx) {
         if (len <= 1) return;
         BoundExpr.SortKey[] keys = keyList.toArray(new BoundExpr.SortKey[0]);
+        if (len >= 4096) {
+            int c0 = keys[0].colIndex();
+            DataType t0 = input.types[c0];
+            if (input.nullBits[c0] == null
+                    && (t0 == DataType.INTEGER || t0 == DataType.DATE
+                            || t0 == DataType.BIGINT || t0 == DataType.DOUBLE)) {
+                radixSortIndices(order, len, input, keys);
+                return;
+            }
+        }
         RowComparator cmp = buildComparator(input, keys);
         if (len <= 32) {
             insertionSort(order, 0, len, cmp);
@@ -253,6 +296,339 @@ public final class SortSink {
         if (i < mid) {
             System.arraycopy(aux, i, a, k, mid - i);
         }
+    }
+
+    private static void radixSortIndices(int[] order, int len, ColumnarBuffer input, BoundExpr.SortKey[] keys) {
+        BoundExpr.SortKey k0 = keys[0];
+        int c0 = k0.colIndex();
+        boolean asc0 = k0.ascending();
+        DataType t0 = input.types[c0];
+        int[] hist = new int[2048];
+        int[] vSrc = order;
+        int[] vDst = new int[len];
+
+        if (t0 == DataType.INTEGER || t0 == DataType.DATE) {
+            int[] col = input.intCols[c0];
+            int[] kSrc = new int[len];
+            int[] kDst = new int[len];
+            for (int i = 0; i < len; i++) {
+                kSrc[i] = sortableIntKey(col[order[i]], asc0);
+            }
+            for (int shift = 0; shift < 32; shift += 11) {
+                Arrays.fill(hist, 0);
+                for (int i = 0; i < len; i++) {
+                    hist[(kSrc[i] >>> shift) & 0x7FF]++;
+                }
+                int sum = 0;
+                boolean singleBucket = false;
+                for (int b = 0; b < 2048; b++) {
+                    int cnt = hist[b];
+                    if (cnt == len) {
+                        singleBucket = true;
+                        break;
+                    }
+                    hist[b] = sum;
+                    sum += cnt;
+                }
+                if (singleBucket) continue;
+                for (int i = 0; i < len; i++) {
+                    int key = kSrc[i];
+                    int pos = hist[(key >>> shift) & 0x7FF]++;
+                    kDst[pos] = key;
+                    vDst[pos] = vSrc[i];
+                }
+                int[] tk = kSrc; kSrc = kDst; kDst = tk;
+                int[] tv = vSrc; vSrc = vDst; vDst = tv;
+            }
+            if (vSrc != order) {
+                System.arraycopy(vSrc, 0, order, 0, len);
+            }
+            if (keys.length > 1) {
+                RowComparator tieCmp = buildComparatorFrom(input, keys, 1);
+                int[] aux = null;
+                int i = 0;
+                while (i < len) {
+                    int kv = kSrc[i];
+                    int j = i + 1;
+                    while (j < len && kSrc[j] == kv) j++;
+                    if (j - i > 1) {
+                        if (j - i <= 32) {
+                            insertionSort(order, i, j, tieCmp);
+                        } else {
+                            if (aux == null) aux = new int[len];
+                            mergeSort(order, aux, i, j, tieCmp);
+                        }
+                    }
+                    i = j;
+                }
+            }
+        } else {
+            long[] kSrc = new long[len];
+            long[] kDst = new long[len];
+            if (t0 == DataType.BIGINT) {
+                long[] col = input.longCols[c0];
+                for (int i = 0; i < len; i++) {
+                    kSrc[i] = sortableLongKey(col[order[i]], asc0);
+                }
+            } else {
+                double[] col = input.doubleCols[c0];
+                for (int i = 0; i < len; i++) {
+                    kSrc[i] = sortableDoubleKey(col[order[i]], asc0);
+                }
+            }
+            for (int shift = 0; shift < 64; shift += 11) {
+                Arrays.fill(hist, 0);
+                for (int i = 0; i < len; i++) {
+                    hist[(int) ((kSrc[i] >>> shift) & 0x7FFL)]++;
+                }
+                int sum = 0;
+                boolean singleBucket = false;
+                for (int b = 0; b < 2048; b++) {
+                    int cnt = hist[b];
+                    if (cnt == len) {
+                        singleBucket = true;
+                        break;
+                    }
+                    hist[b] = sum;
+                    sum += cnt;
+                }
+                if (singleBucket) continue;
+                for (int i = 0; i < len; i++) {
+                    long key = kSrc[i];
+                    int pos = hist[(int) ((key >>> shift) & 0x7FFL)]++;
+                    kDst[pos] = key;
+                    vDst[pos] = vSrc[i];
+                }
+                long[] tk = kSrc; kSrc = kDst; kDst = tk;
+                int[] tv = vSrc; vSrc = vDst; vDst = tv;
+            }
+            if (vSrc != order) {
+                System.arraycopy(vSrc, 0, order, 0, len);
+            }
+            if (keys.length > 1) {
+                RowComparator tieCmp = buildComparatorFrom(input, keys, 1);
+                int[] aux = null;
+                int i = 0;
+                while (i < len) {
+                    long kv = kSrc[i];
+                    int j = i + 1;
+                    while (j < len && kSrc[j] == kv) j++;
+                    if (j - i > 1) {
+                        if (j - i <= 32) {
+                            insertionSort(order, i, j, tieCmp);
+                        } else {
+                            if (aux == null) aux = new int[len];
+                            mergeSort(order, aux, i, j, tieCmp);
+                        }
+                    }
+                    i = j;
+                }
+            }
+        }
+    }
+
+    /**
+     * Iterative 11-bit MSD radix Top-K select + sort returning the sorted row indices of the
+     * smallest {@code keep} rows according to {@code keyList} (falls back to full sort for
+     * nullable/VARCHAR/BOOLEAN key0 or when {@code n < keep * 2}).
+     */
+    static int[] selectAndSortTopK(ColumnarBuffer buf, List<BoundExpr.SortKey> keyList, int keep) {
+        int n = buf.rowCount;
+        if (n == 0 || keep <= 0) {
+            return new int[0];
+        }
+        if (n <= keep) {
+            int[] order = new int[n];
+            for (int i = 0; i < n; i++) order[i] = i;
+            sortIndices(order, n, buf, keyList, null);
+            return order;
+        }
+        BoundExpr.SortKey k0 = keyList.get(0);
+        int c0 = k0.colIndex();
+        boolean asc0 = k0.ascending();
+        DataType t0 = buf.types[c0];
+        if (buf.nullBits[c0] == null
+                && (t0 == DataType.INTEGER || t0 == DataType.DATE
+                        || t0 == DataType.BIGINT || t0 == DataType.DOUBLE)
+                && n >= (long) keep * 2L) {
+            int[] out = new int[keep];
+            int outPos = 0;
+            int need = keep;
+            int[] cand = null; // null represents implicit 0..n-1
+            int candLen = n;
+            boolean is32 = (t0 == DataType.INTEGER || t0 == DataType.DATE);
+            int shift = is32 ? 21 : 53;
+            int[] hist = new int[2048];
+            int[] iCol = is32 ? buf.intCols[c0] : null;
+            long[] lCol = (t0 == DataType.BIGINT) ? buf.longCols[c0] : null;
+            double[] dCol = (t0 == DataType.DOUBLE) ? buf.doubleCols[c0] : null;
+
+            while (true) {
+                Arrays.fill(hist, 0);
+                if (is32) {
+                    if (cand == null) {
+                        for (int r = 0; r < n; r++) hist[(sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF]++;
+                    } else {
+                        for (int i = 0; i < candLen; i++) hist[(sortableIntKey(iCol[cand[i]], asc0) >>> shift) & 0x7FF]++;
+                    }
+                } else if (lCol != null) {
+                    if (cand == null) {
+                        for (int r = 0; r < n; r++) hist[(int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL)]++;
+                    } else {
+                        for (int i = 0; i < candLen; i++) hist[(int) ((sortableLongKey(lCol[cand[i]], asc0) >>> shift) & 0x7FFL)]++;
+                    }
+                } else {
+                    if (cand == null) {
+                        for (int r = 0; r < n; r++) hist[(int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL)]++;
+                    } else {
+                        for (int i = 0; i < candLen; i++) hist[(int) ((sortableDoubleKey(dCol[cand[i]], asc0) >>> shift) & 0x7FFL)]++;
+                    }
+                }
+
+                int strictCount = 0;
+                int cutBucket = 0;
+                while (cutBucket < 2047 && strictCount + hist[cutBucket] < need) {
+                    strictCount += hist[cutBucket];
+                    cutBucket++;
+                }
+                int boundCount = hist[cutBucket];
+
+                if (strictCount > 0) {
+                    if (is32) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) < cutBucket) out[outPos++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) < cutBucket) out[outPos++] = r;
+                            }
+                        }
+                    } else if (lCol != null) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) < cutBucket) out[outPos++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) < cutBucket) out[outPos++] = r;
+                            }
+                        }
+                    } else {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) < cutBucket) out[outPos++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) < cutBucket) out[outPos++] = r;
+                            }
+                        }
+                    }
+                    need -= strictCount;
+                }
+
+                if (need == 0) {
+                    sortIndices(out, keep, buf, keyList, null);
+                    return out;
+                }
+
+                if (boundCount <= Math.max(need * 2, 4096) || shift == 0) {
+                    int[] bound = new int[boundCount];
+                    int bp = 0;
+                    if (is32) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) == cutBucket) bound[bp++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) == cutBucket) bound[bp++] = r;
+                            }
+                        }
+                    } else if (lCol != null) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) bound[bp++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) bound[bp++] = r;
+                            }
+                        }
+                    } else {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) bound[bp++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) bound[bp++] = r;
+                            }
+                        }
+                    }
+                    sortIndices(bound, boundCount, buf, keyList, null);
+                    if (outPos > 1) {
+                        sortIndices(out, outPos, buf, keyList, null);
+                    }
+                    System.arraycopy(bound, 0, out, outPos, need);
+                    return out;
+                }
+
+                if (boundCount < candLen) {
+                    int[] nextCand = new int[boundCount];
+                    int np = 0;
+                    if (is32) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) == cutBucket) nextCand[np++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if (((sortableIntKey(iCol[r], asc0) >>> shift) & 0x7FF) == cutBucket) nextCand[np++] = r;
+                            }
+                        }
+                    } else if (lCol != null) {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) nextCand[np++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableLongKey(lCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) nextCand[np++] = r;
+                            }
+                        }
+                    } else {
+                        if (cand == null) {
+                            for (int r = 0; r < n; r++) {
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) nextCand[np++] = r;
+                            }
+                        } else {
+                            for (int i = 0; i < candLen; i++) {
+                                int r = cand[i];
+                                if ((int) ((sortableDoubleKey(dCol[r], asc0) >>> shift) & 0x7FFL) == cutBucket) nextCand[np++] = r;
+                            }
+                        }
+                    }
+                    cand = nextCand;
+                    candLen = boundCount;
+                }
+                shift = Math.max(0, shift - 11);
+            }
+        }
+
+        int[] order = new int[n];
+        for (int i = 0; i < n; i++) order[i] = i;
+        sortIndices(order, n, buf, keyList, null);
+        return Arrays.copyOf(order, keep);
     }
 
     public static ColumnarBuffer sort(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit) {
