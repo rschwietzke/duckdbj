@@ -518,6 +518,124 @@ public final class ColumnarBuffer {
     }
 
     /**
+     * Gathers {@code cnt} rows from {@code src} at {@code rowIndices[off .. off + cnt)} using
+     * tight column-by-column typed loops (all 6 {@link DataType}s + NULL bits + pre-sized strings).
+     */
+    public void appendFromIndices(ColumnarBuffer src, int[] rowIndices, int off, int cnt) {
+        if (cnt <= 0) return;
+        int base = rowCount;
+        ensureCapacity(base + cnt);
+        for (int c = 0; c < types.length; c++) {
+            long[] snb = src.nullBits[c];
+            boolean hasNulls = (snb != null);
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    int[] s = src.intCols[c];
+                    int[] d = intCols[c];
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) d[base + i] = s[rowIndices[off + i]];
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            d[base + i] = s[r];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) == 0) setNull(c, base + i);
+                        }
+                    }
+                }
+                case BIGINT -> {
+                    long[] s = src.longCols[c];
+                    long[] d = longCols[c];
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) d[base + i] = s[rowIndices[off + i]];
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            d[base + i] = s[r];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) == 0) setNull(c, base + i);
+                        }
+                    }
+                }
+                case DOUBLE -> {
+                    double[] s = src.doubleCols[c];
+                    double[] d = doubleCols[c];
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) d[base + i] = s[rowIndices[off + i]];
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            d[base + i] = s[r];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) == 0) setNull(c, base + i);
+                        }
+                    }
+                }
+                case BOOLEAN -> {
+                    byte[] s = src.boolCols[c];
+                    byte[] d = boolCols[c];
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) d[base + i] = s[rowIndices[off + i]];
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            d[base + i] = s[r];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) == 0) setNull(c, base + i);
+                        }
+                    }
+                }
+                case VARCHAR -> {
+                    byte[] sb = src.strBytes[c];
+                    int[] so = src.strOffsets[c];
+                    int[] sl = src.strLengths[c];
+                    int addBytes = 0;
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) addBytes += sl[rowIndices[off + i]];
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) != 0) addBytes += sl[r];
+                        }
+                    }
+                    int pos = strBytesUsed[c];
+                    byte[] db = strBytes[c];
+                    if (pos + addBytes > db.length) {
+                        int nextCap = db.length == 0 ? 1024 : db.length * 2;
+                        db = Arrays.copyOf(db, Math.max(pos + addBytes, nextCap));
+                        strBytes[c] = db;
+                    }
+                    int[] dso = strOffsets[c];
+                    int[] dsl = strLengths[c];
+                    if (!hasNulls) {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            int l = sl[r];
+                            if (l > 0) System.arraycopy(sb, so[r], db, pos, l);
+                            dso[base + i] = pos;
+                            dsl[base + i] = l;
+                            pos += l;
+                        }
+                    } else {
+                        for (int i = 0; i < cnt; i++) {
+                            int r = rowIndices[off + i];
+                            if ((snb[r >>> 6] & (1L << (r & 63))) == 0) {
+                                setNull(c, base + i);
+                                dso[base + i] = pos;
+                                dsl[base + i] = 0;
+                            } else {
+                                int l = sl[r];
+                                if (l > 0) System.arraycopy(sb, so[r], db, pos, l);
+                                dso[base + i] = pos;
+                                dsl[base + i] = l;
+                                pos += l;
+                            }
+                        }
+                    }
+                    strBytesUsed[c] = pos;
+                }
+            }
+        }
+        rowCount = base + cnt;
+    }
+
+    /**
      * Same as {@link #appendRows}, except any column with a non-null {@code intOverrides[c]} is
      * stored as a 4-byte {@code int} into {@code intCols[c]} (preserving validity nulls from {@code chunk}).
      */

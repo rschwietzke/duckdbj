@@ -39,6 +39,8 @@ public final class HashJoinTable {
     public int[] intKeys;
     public long[] longKeys;
     public long[] strHashes;
+    public long[] openIntTable; // packed (key << 32) | (row & 0xFFFFFFFFL); -1L empty sentinel
+    public boolean uniqueIntKeys;
     public int minInt = Integer.MAX_VALUE;
     public int maxInt = Integer.MIN_VALUE;
     public long minLong = Long.MAX_VALUE;
@@ -78,6 +80,17 @@ public final class HashJoinTable {
 
     public HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload,
                          boolean useBloom, ExecutionContext ctx) {
+        this(buildTypes, buildKeyCols, payload, useBloom, ctx, true, true, null);
+    }
+
+    HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload,
+                  boolean useBloom, ExecutionContext ctx, boolean isGracePartition) {
+        this(buildTypes, buildKeyCols, payload, useBloom, ctx, !isGracePartition, !isGracePartition, null);
+    }
+
+    HashJoinTable(DataType[] buildTypes, int[] buildKeyCols, ColumnarBuffer payload,
+                  boolean useBloom, ExecutionContext ctx,
+                  boolean allowDirectInt, boolean buildPayloadDicts, long[] reusableOpenIntTable) {
         this.buildTypes = buildTypes;
         this.buildKeyCols = buildKeyCols;
         this.payload = payload;
@@ -96,8 +109,10 @@ public final class HashJoinTable {
         } else {
             this.mode = Mode.GENERAL;
         }
-        buildIndex(ctx);
-        buildPayloadDictionaries();
+        buildIndex(ctx, allowDirectInt, reusableOpenIntTable);
+        if (buildPayloadDicts) {
+            buildPayloadDictionaries();
+        }
     }
 
     private static boolean isIntOrDate(DataType t) {
@@ -164,6 +179,9 @@ public final class HashJoinTable {
 
         long range = (long) max - (long) min + 1L;
         long maxAllowed = Math.min(16_000_000L, Math.max(262_144L, (long) valid * 32L));
+        if (ctx != null) {
+            maxAllowed = Math.min(maxAllowed, Math.max(262_144L, ctx.operatorSpillThresholdBytes() / 8L));
+        }
         if (range <= 0 || range > maxAllowed) {
             return false;
         }
@@ -198,7 +216,7 @@ public final class HashJoinTable {
         return true;
     }
 
-    private void buildIndex(ExecutionContext ctx) {
+    private void buildIndex(ExecutionContext ctx, boolean allowDirectInt, long[] reusableOpenIntTable) {
         int n = payload.rowCount;
         if (n == 0) {
             this.head = new int[16];
@@ -210,15 +228,12 @@ public final class HashJoinTable {
         }
 
         // Try zero-hash DIRECT_INT lookup for dense unique integer/date keys
-        if (mode == Mode.INT_KEY && tryBuildDirectInt(n, ctx)) {
+        if (allowDirectInt && mode == Mode.INT_KEY && tryBuildDirectInt(n, ctx)) {
             return;
         }
 
         int threads = (ctx != null && n >= 32_768) ? Math.min(ctx.threads(), 8) : 1;
         int buckets = Math.max(16, Integer.highestOneBit(Math.max(1, n * 2 - 1)) << 1);
-        this.head = new int[buckets];
-        Arrays.fill(head, -1);
-        this.next = new int[n];
         this.mask = buckets - 1;
 
         // Size Bloom filter (~16 bits per build row, min 1024 bits, power-of-2 longs)
@@ -230,6 +245,15 @@ public final class HashJoinTable {
         } else {
             this.useBloom = false;
         }
+
+        if (mode == Mode.INT_KEY && threads <= 1) {
+            buildOpenIntKey(n, buckets, reusableOpenIntTable);
+            return;
+        }
+
+        this.head = new int[buckets];
+        Arrays.fill(head, -1);
+        this.next = new int[n];
 
         switch (mode) {
             case INT_KEY -> buildIntKey(n, buckets, threads, ctx);
@@ -249,6 +273,62 @@ public final class HashJoinTable {
             }
             case DIRECT_INT -> throw new IllegalStateException();
         }
+    }
+
+    private void buildOpenIntKey(int n, int buckets, long[] reusableOpenIntTable) {
+        int kc = buildKeyCols[0];
+        int[] kCol = payload.intCols[kc];
+        this.intKeys = kCol;
+        boolean hasNulls = payload.nullBits[kc] != null;
+
+        long[] table;
+        if (reusableOpenIntTable != null && reusableOpenIntTable.length >= buckets) {
+            table = reusableOpenIntTable;
+            Arrays.fill(table, 0, buckets, -1L);
+        } else {
+            table = new long[buckets];
+            Arrays.fill(table, -1L);
+        }
+        int m = buckets - 1;
+        int min = Integer.MAX_VALUE;
+        int max = Integer.MIN_VALUE;
+        int valid = 0;
+        boolean unique = true;
+        boolean bloomOn = this.useBloom;
+        long[] bl = this.bloom;
+        int bMask = this.bloomMask;
+
+        for (int r = 0; r < n; r++) {
+            if (hasNulls && !payload.isValid(kc, r)) {
+                continue;
+            }
+            int k = kCol[r];
+            if (k < min) min = k;
+            if (k > max) max = k;
+            valid++;
+            int h = mix32(k);
+            int slot = h & m;
+            while (true) {
+                long cur = table[slot];
+                if (cur == -1L) {
+                    table[slot] = (((long) k) << 32) | (r & 0xFFFFFFFFL);
+                    break;
+                }
+                if ((int) (cur >>> 32) == k) {
+                    unique = false;
+                }
+                slot = (slot + 1) & m;
+            }
+            if (bloomOn) {
+                int word = h & bMask;
+                bl[word] |= (1L << (h >>> 26)) | (1L << ((h >>> 20) & 63));
+            }
+        }
+        this.openIntTable = table;
+        this.uniqueIntKeys = unique;
+        this.minInt = min;
+        this.maxInt = max;
+        this.validKeyCount = valid;
     }
 
     public static int radixPartitionShift(int buckets, int bloomLen, int parts, boolean useBloom) {

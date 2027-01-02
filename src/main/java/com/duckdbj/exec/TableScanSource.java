@@ -100,6 +100,54 @@ public final class TableScanSource implements PhysicalSource {
         return dynamicFilters.size();
     }
 
+    public long unfilteredRowCount() {
+        return (!filters.isEmpty() || !dynamicFilters.isEmpty()) ? -1L : table.rowCount();
+    }
+
+    public long estimateUnfilteredBuildBytes() {
+        if (!filters.isEmpty() || !dynamicFilters.isEmpty()) {
+            return -1L;
+        }
+        long rows = table.rowCount();
+        if (rows <= 0) {
+            return 0L;
+        }
+        long total = rows * 16L; // hash index overhead matching HashJoinBuildSink
+        for (int p = 0; p < projectedCols.length; p++) {
+            int tc = projectedCols[p];
+            total += switch (outputTypes[p]) {
+                case INTEGER, DATE -> rows * 4L;
+                case BIGINT, DOUBLE -> rows * 8L;
+                case BOOLEAN -> rows;
+                case VARCHAR -> {
+                    long strBytes = 0L;
+                    for (RowGroup rg : table.rowGroups()) {
+                        if (rg.isDiskBacked()) {
+                            var meta = rg.blockMeta(tc);
+                            if (meta != null) {
+                                byte tag = meta.encodingTag();
+                                if (tag == com.duckdbj.storage.disk.ColumnCodec.TAG_DICT_BITPACK) {
+                                    strBytes += Math.max(meta.compressedLen(), rg.rowCount * 12L);
+                                } else if (tag == com.duckdbj.storage.disk.ColumnCodec.TAG_FSST_STRING) {
+                                    strBytes += meta.compressedLen() * 2L;
+                                } else {
+                                    strBytes += meta.compressedLen();
+                                }
+                            }
+                        } else if (rg.columns != null) {
+                            ColumnSegment seg = rg.columns[tc];
+                            if (seg != null) {
+                                strBytes += (seg.stringBytes != null) ? seg.stringBytes.length : (rg.rowCount * 12L);
+                            }
+                        }
+                    }
+                    yield rows * 8L + strBytes;
+                }
+            };
+        }
+        return total;
+    }
+
     public boolean shouldPushDynamicIntRange(int projCol, int lo, int hi) {
         int tableCol = projectedCols[projCol];
         int gMin = Integer.MAX_VALUE;

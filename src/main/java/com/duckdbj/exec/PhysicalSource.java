@@ -10,5 +10,11 @@ public interface PhysicalSource {
 
     Object createLocalState(ExecutionContext ctx);
 
+    default void finishLocalState(Object localState, ExecutionContext ctx, PhysicalOperator.Consumer next) {}
+
+    default PhysicalSource nextPhase() {
+        return null;
+    }
+
     default void close() {}
 }

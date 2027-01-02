@@ -21,6 +21,8 @@ public final class StringColumnVector extends ColumnVector {
     public int[] offsets;
     public int[] lengths;
     public int bytesUsed;
+    private byte[] ownedBytes = EMPTY_BYTES;
+    private boolean externalBytes;
 
     // Optional dictionary encoding
     public boolean isDictionaryEncoded;
@@ -40,7 +42,23 @@ public final class StringColumnVector extends ColumnVector {
     @Override
     public void reset() {
         super.reset();
+        if (externalBytes) {
+            this.bytes = ownedBytes;
+            this.externalBytes = false;
+        }
         this.bytesUsed = 0;
+        this.isDictionaryEncoded = false;
+        this.dictValues = null;
+        this.dictSize = 0;
+    }
+
+    public void setExternalBuffer(byte[] externalBuf) {
+        if (!externalBytes) {
+            ownedBytes = this.bytes;
+        }
+        this.bytes = externalBuf != null ? externalBuf : EMPTY_BYTES;
+        this.bytesUsed = -1;
+        this.externalBytes = true;
         this.isDictionaryEncoded = false;
         this.dictValues = null;
         this.dictSize = 0;
@@ -60,9 +78,15 @@ public final class StringColumnVector extends ColumnVector {
     }
 
     public void ensureByteCapacity(int needed) {
+        if (externalBytes) {
+            this.bytes = ownedBytes;
+            this.externalBytes = false;
+            this.bytesUsed = 0;
+        }
         if (bytes.length < needed) {
             int nextCap = bytes.length == 0 ? Math.max(64, capacity * 16) : bytes.length * 2;
             bytes = Arrays.copyOf(bytes, Math.max(needed, nextCap));
+            ownedBytes = bytes;
         }
     }
 
@@ -73,6 +97,11 @@ public final class StringColumnVector extends ColumnVector {
     }
 
     public void setString(int row, byte[] src, int off, int len) {
+        if (externalBytes) {
+            this.bytes = ownedBytes;
+            this.externalBytes = false;
+            this.bytesUsed = 0;
+        }
         ensureCapacity(row + 1);
         ensureByteCapacity(bytesUsed + len);
         System.arraycopy(src, off, bytes, bytesUsed, len);
@@ -181,13 +210,24 @@ public final class StringColumnVector extends ColumnVector {
             return;
         }
 
-        if (sel == null) {
+        if (sel == null && !s.externalBytes && s.bytesUsed >= 0) {
             ensureByteCapacity(s.bytesUsed);
             System.arraycopy(s.bytes, 0, bytes, 0, s.bytesUsed);
             System.arraycopy(s.offsets, 0, offsets, 0, count);
             System.arraycopy(s.lengths, 0, lengths, 0, count);
             bytesUsed = s.bytesUsed;
             validity.copyFrom(s.validity, count);
+        } else if (sel == null) {
+            validity.resetAllValid();
+            for (int i = 0; i < count; i++) {
+                if (!s.validity.isValid(i)) {
+                    validity.setNull(i, capacity);
+                    offsets[i] = bytesUsed;
+                    lengths[i] = 0;
+                } else {
+                    setString(i, s.bytes, s.offsets[i], s.lengths[i]);
+                }
+            }
         } else {
             int n = sel.size;
             int[] idx = sel.indices;

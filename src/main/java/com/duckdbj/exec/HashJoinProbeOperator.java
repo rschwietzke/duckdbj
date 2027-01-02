@@ -57,14 +57,21 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
         return new ProbeState(ht, out, selScratch, ctx.isSimdEnabled());
     }
 
-    private final class ProbeState implements LocalState {
-        final HashJoinTable ht;
+    ProbeState createReusableProbeState(ExecutionContext ctx) {
+        DataChunk out = DataChunk.allocate(outputTypes, VectorConstants.STANDARD_VECTOR_SIZE);
+        SelectionVector selScratch = residualFilter != null ? new SelectionVector(VectorConstants.STANDARD_VECTOR_SIZE) : null;
+        return new ProbeState(null, out, selScratch, ctx.isSimdEnabled());
+    }
+
+    final class ProbeState implements LocalState {
+        HashJoinTable ht;
         final DataChunk out;
         final SelectionVector selScratch;
         final boolean simd;
         final int[] matchBuild = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         final int[] matchProbe = new int[VectorConstants.STANDARD_VECTOR_SIZE];
         int matchCount = 0;
+        boolean probeIdentity = false;
 
         // Per-dictionary probe cache for STR_KEY joins (-2=unresolved, -1=no match, >=0=unique build row, -3=multi-match)
         byte[][] lastProbeDict;
@@ -79,8 +86,17 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
             this.simd = simd;
         }
 
+        void resetTable(HashJoinTable nextHt) {
+            this.ht = nextHt;
+            this.matchCount = 0;
+            this.probeIdentity = false;
+            this.lastProbeDict = null;
+        }
+
         private void flushBatch(DataChunk probe, Consumer next) {
             int m = matchCount;
+            boolean isProbeId = probeIdentity;
+            probeIdentity = false;
             if (m == 0) return;
             matchCount = 0;
             out.reset();
@@ -175,12 +191,27 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                             byte[] sb = payload.strBytes[c];
                             int[] so = payload.strOffsets[c];
                             int[] sl = payload.strLengths[c];
-                            for (int i = 0; i < m; i++) {
-                                int br = mb[i];
-                                if (hasNulls && !payload.isValid(c, br)) {
-                                    sv.validity.setNull(i, sv.capacity);
-                                } else {
-                                    sv.setString(i, sb, so[br], sl[br]);
+                            sv.setExternalBuffer(sb);
+                            sv.ensureCapacity(m);
+                            int[] dOff = sv.offsets;
+                            int[] dLen = sv.lengths;
+                            if (!hasNulls) {
+                                for (int i = 0; i < m; i++) {
+                                    int br = mb[i];
+                                    dOff[i] = so[br];
+                                    dLen[i] = sl[br];
+                                }
+                            } else {
+                                for (int i = 0; i < m; i++) {
+                                    int br = mb[i];
+                                    if (!payload.isValid(c, br)) {
+                                        dOff[i] = 0;
+                                        dLen[i] = 0;
+                                        sv.validity.setNull(i, sv.capacity);
+                                    } else {
+                                        dOff[i] = so[br];
+                                        dLen[i] = sl[br];
+                                    }
                                 }
                             }
                         }
@@ -199,7 +230,11 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                         int[] s = ((IntColumnVector) src).data;
                         int[] d = ((IntColumnVector) dst).data;
                         if (allValid) {
-                            for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            if (isProbeId) {
+                                System.arraycopy(s, 0, d, 0, m);
+                            } else {
+                                for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            }
                         } else {
                             for (int i = 0; i < m; i++) {
                                 int pr = mp[i];
@@ -212,7 +247,11 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                         long[] s = ((LongColumnVector) src).data;
                         long[] d = ((LongColumnVector) dst).data;
                         if (allValid) {
-                            for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            if (isProbeId) {
+                                System.arraycopy(s, 0, d, 0, m);
+                            } else {
+                                for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            }
                         } else {
                             for (int i = 0; i < m; i++) {
                                 int pr = mp[i];
@@ -225,7 +264,11 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                         double[] s = ((DoubleColumnVector) src).data;
                         double[] d = ((DoubleColumnVector) dst).data;
                         if (allValid) {
-                            for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            if (isProbeId) {
+                                System.arraycopy(s, 0, d, 0, m);
+                            } else {
+                                for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            }
                         } else {
                             for (int i = 0; i < m; i++) {
                                 int pr = mp[i];
@@ -238,7 +281,11 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                         byte[] s = ((BooleanColumnVector) src).data;
                         byte[] d = ((BooleanColumnVector) dst).data;
                         if (allValid) {
-                            for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            if (isProbeId) {
+                                System.arraycopy(s, 0, d, 0, m);
+                            } else {
+                                for (int i = 0; i < m; i++) d[i] = s[mp[i]];
+                            }
                         } else {
                             for (int i = 0; i < m; i++) {
                                 int pr = mp[i];
@@ -297,6 +344,7 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
             if (ht.payload.rowCount == 0) return;
             int n = probe.size();
             if (n == 0) return;
+            probeIdentity = false;
             SelectionVector sel = probe.sel;
             int[] idx = sel != null ? sel.indices : null;
             int[] mb = matchBuild;
@@ -310,31 +358,55 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                     int min = ht.minInt;
                     int max = ht.maxInt;
                     if (idx == null && probeAllValid) {
+                        boolean id = (matchCount == 0);
+                        int prevK = 0;
+                        int prevBr = -1;
+                        boolean hasPrev = false;
                         for (int i = 0; i < n; i++) {
                             int k = pk[i];
-                            if (k >= min && k <= max) {
-                                int br = direct[k - min];
-                                if (br >= 0) {
-                                    mb[matchCount] = br;
-                                    mp[matchCount] = i;
-                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
-                                        flushBatch(probe, next);
-                                    }
+                            int br;
+                            if (hasPrev && k == prevK) {
+                                br = prevBr;
+                            } else {
+                                br = (k >= min && k <= max) ? direct[k - min] : -1;
+                                prevK = k;
+                                prevBr = br;
+                                hasPrev = true;
+                            }
+                            if (br >= 0) {
+                                mb[matchCount] = br;
+                                mp[matchCount] = i;
+                                if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                    probeIdentity = id;
+                                    flushBatch(probe, next);
+                                    id = false;
                                 }
+                            } else {
+                                id = false;
                             }
                         }
+                        probeIdentity = id;
                     } else if (probeAllValid) {
+                        int prevK = 0;
+                        int prevBr = -1;
+                        boolean hasPrev = false;
                         for (int i = 0; i < n; i++) {
                             int pr = idx[i];
                             int k = pk[pr];
-                            if (k >= min && k <= max) {
-                                int br = direct[k - min];
-                                if (br >= 0) {
-                                    mb[matchCount] = br;
-                                    mp[matchCount] = pr;
-                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
-                                        flushBatch(probe, next);
-                                    }
+                            int br;
+                            if (hasPrev && k == prevK) {
+                                br = prevBr;
+                            } else {
+                                br = (k >= min && k <= max) ? direct[k - min] : -1;
+                                prevK = k;
+                                prevBr = br;
+                                hasPrev = true;
+                            }
+                            if (br >= 0) {
+                                mb[matchCount] = br;
+                                mp[matchCount] = pr;
+                                if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                    flushBatch(probe, next);
                                 }
                             }
                         }
@@ -359,30 +431,144 @@ public final class HashJoinProbeOperator implements PhysicalOperator {
                 case INT_KEY -> {
                     int[] pk = ((IntColumnVector) probe.vectors[probeKeyCols[0]]).data;
                     boolean probeAllValid = probe.vectors[probeKeyCols[0]].validity.allValid;
-                    int[] head = ht.head;
-                    int[] nextArr = ht.next;
-                    int[] bKeys = ht.intKeys;
                     int mask = ht.mask;
                     int min = ht.minInt;
                     int max = ht.maxInt;
                     boolean bloom = ht.useBloom;
-                    for (int i = 0; i < n; i++) {
-                        int pr = idx != null ? idx[i] : i;
-                        if (!probeAllValid && !probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
-                        int k = pk[pr];
-                        if (k < min || k > max) continue;
-                        int h = HashJoinTable.mix32(k);
-                        if (bloom && !ht.probeBloomInt(h)) continue;
-                        int br = head[h & mask];
-                        while (br != -1) {
-                            if (bKeys[br] == k) {
-                                mb[matchCount] = br;
-                                mp[matchCount] = pr;
-                                if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
-                                    flushBatch(probe, next);
+                    long[] open = ht.openIntTable;
+                    if (open != null) {
+                        if (ht.uniqueIntKeys && idx == null && probeAllValid && !bloom) {
+                            boolean id = (matchCount == 0);
+                            int prevK = 0;
+                            int prevBr = -1;
+                            boolean hasPrev = false;
+                            for (int i = 0; i < n; i++) {
+                                int k = pk[i];
+                                int br;
+                                if (hasPrev && k == prevK) {
+                                    br = prevBr;
+                                } else {
+                                    if (k < min || k > max) {
+                                        br = -1;
+                                    } else {
+                                        br = -1;
+                                        int slot = HashJoinTable.mix32(k) & mask;
+                                        while (true) {
+                                            long entry = open[slot];
+                                            if (entry == -1L) break;
+                                            if ((int) (entry >>> 32) == k) {
+                                                br = (int) entry;
+                                                break;
+                                            }
+                                            slot = (slot + 1) & mask;
+                                        }
+                                    }
+                                    prevK = k;
+                                    prevBr = br;
+                                    hasPrev = true;
+                                }
+                                if (br >= 0) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = i;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        probeIdentity = id;
+                                        flushBatch(probe, next);
+                                        id = false;
+                                    }
+                                } else {
+                                    id = false;
                                 }
                             }
-                            br = nextArr[br];
+                            probeIdentity = id;
+                        } else if (ht.uniqueIntKeys) {
+                            int prevK = 0;
+                            int prevBr = -1;
+                            boolean hasPrev = false;
+                            for (int i = 0; i < n; i++) {
+                                int pr = idx != null ? idx[i] : i;
+                                if (!probeAllValid && !probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
+                                int k = pk[pr];
+                                int br;
+                                if (hasPrev && k == prevK) {
+                                    br = prevBr;
+                                } else {
+                                    if (k < min || k > max) {
+                                        br = -1;
+                                    } else {
+                                        int h = HashJoinTable.mix32(k);
+                                        if (bloom && !ht.probeBloomInt(h)) {
+                                            br = -1;
+                                        } else {
+                                            br = -1;
+                                            int slot = h & mask;
+                                            while (true) {
+                                                long entry = open[slot];
+                                                if (entry == -1L) break;
+                                                if ((int) (entry >>> 32) == k) {
+                                                    br = (int) entry;
+                                                    break;
+                                                }
+                                                slot = (slot + 1) & mask;
+                                            }
+                                        }
+                                    }
+                                    prevK = k;
+                                    prevBr = br;
+                                    hasPrev = true;
+                                }
+                                if (br >= 0) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = pr;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        flushBatch(probe, next);
+                                    }
+                                }
+                            }
+                        } else {
+                            for (int i = 0; i < n; i++) {
+                                int pr = idx != null ? idx[i] : i;
+                                if (!probeAllValid && !probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
+                                int k = pk[pr];
+                                if (k < min || k > max) continue;
+                                int h = HashJoinTable.mix32(k);
+                                if (bloom && !ht.probeBloomInt(h)) continue;
+                                int slot = h & mask;
+                                while (true) {
+                                    long entry = open[slot];
+                                    if (entry == -1L) break;
+                                    if ((int) (entry >>> 32) == k) {
+                                        mb[matchCount] = (int) entry;
+                                        mp[matchCount] = pr;
+                                        if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                            flushBatch(probe, next);
+                                        }
+                                    }
+                                    slot = (slot + 1) & mask;
+                                }
+                            }
+                        }
+                    } else {
+                        int[] head = ht.head;
+                        int[] nextArr = ht.next;
+                        int[] bKeys = ht.intKeys;
+                        for (int i = 0; i < n; i++) {
+                            int pr = idx != null ? idx[i] : i;
+                            if (!probeAllValid && !probe.vectors[probeKeyCols[0]].validity.isValid(pr)) continue;
+                            int k = pk[pr];
+                            if (k < min || k > max) continue;
+                            int h = HashJoinTable.mix32(k);
+                            if (bloom && !ht.probeBloomInt(h)) continue;
+                            int br = head[h & mask];
+                            while (br != -1) {
+                                if (bKeys[br] == k) {
+                                    mb[matchCount] = br;
+                                    mp[matchCount] = pr;
+                                    if (++matchCount == VectorConstants.STANDARD_VECTOR_SIZE) {
+                                        flushBatch(probe, next);
+                                    }
+                                }
+                                br = nextArr[br];
+                            }
                         }
                     }
                 }

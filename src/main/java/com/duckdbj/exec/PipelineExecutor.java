@@ -17,37 +17,42 @@ public final class PipelineExecutor {
 
     public static void execute(PhysicalSource source, List<PhysicalOperator> operators,
                                PhysicalSink sink, ExecutionContext ctx) {
+        PhysicalSource cur = source;
+        List<PhysicalOperator> curOps = operators;
         try {
-            int morsels = source.morselCount();
-            int numThreads = Math.min(ctx.threads(), Math.max(1, morsels));
+            while (cur != null) {
+                int morsels = cur.morselCount();
+                int numThreads = Math.min(ctx.threads(), Math.max(1, morsels));
 
-            if (morsels == 0) {
-                sink.finalizeSink(ctx);
-                return;
-            }
-
-            if (numThreads <= 1) {
-                runWorker(source, operators, sink, ctx, new AtomicInteger(0), morsels);
-                sink.finalizeSink(ctx);
-                return;
-            }
-
-            AtomicInteger nextMorsel = new AtomicInteger(0);
-            List<Future<?>> futures = new ArrayList<>(numThreads);
-            for (int t = 0; t < numThreads; t++) {
-                futures.add(ctx.executor().submit(() -> runWorker(source, operators, sink, ctx, nextMorsel, morsels)));
-            }
-            try {
-                for (Future<?> f : futures) {
-                    f.get();
+                if (morsels > 0) {
+                    if (numThreads <= 1) {
+                        runWorker(cur, curOps, sink, ctx, new AtomicInteger(0), morsels);
+                    } else {
+                        AtomicInteger nextMorsel = new AtomicInteger(0);
+                        List<Future<?>> futures = new ArrayList<>(numThreads);
+                        final PhysicalSource activeSrc = cur;
+                        final List<PhysicalOperator> activeOps = curOps;
+                        for (int t = 0; t < numThreads; t++) {
+                            futures.add(ctx.executor().submit(() -> runWorker(activeSrc, activeOps, sink, ctx, nextMorsel, morsels)));
+                        }
+                        try {
+                            for (Future<?> f : futures) {
+                                f.get();
+                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException("Pipeline execution interrupted", e);
+                        } catch (ExecutionException e) {
+                            Throwable c = e.getCause();
+                            if (c instanceof RuntimeException re) throw re;
+                            throw new RuntimeException("Pipeline execution failed", c);
+                        }
+                    }
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException("Pipeline execution interrupted", e);
-            } catch (ExecutionException e) {
-                Throwable c = e.getCause();
-                if (c instanceof RuntimeException re) throw re;
-                throw new RuntimeException("Pipeline execution failed", c);
+                PhysicalSource next = cur.nextPhase();
+                PhysicalSource finished = cur;
+                cur = next;
+                finished.close();
             }
             sink.finalizeSink(ctx);
         } catch (Throwable t) {
@@ -56,9 +61,11 @@ public final class PipelineExecutor {
             } catch (Throwable ignored) {}
             throw t;
         } finally {
-            try {
-                source.close();
-            } catch (Throwable ignored) {}
+            if (cur != null) {
+                try {
+                    cur.close();
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -89,6 +96,7 @@ public final class PipelineExecutor {
         while ((m = nextMorsel.getAndIncrement()) < morselCount) {
             source.scanMorsel(m, srcState, ctx, chain);
         }
+        source.finishLocalState(srcState, ctx, chain);
 
         // Flush any buffered operator states in forward order
         for (int i = 0; i < opCount; i++) {

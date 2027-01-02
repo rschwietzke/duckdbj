@@ -3338,6 +3338,287 @@ class SqlAndEngineUnitTest {
             }
         }
     }
+
+    @Test
+    void testHybridGraceHashJoinResidentAndSpilledParity() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_hybrid_r10_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddlBuild = "CREATE TABLE hyb_build (k1 INTEGER, k2 INTEGER, sk VARCHAR, v DOUBLE, payload VARCHAR)";
+            String ddlProbe = "CREATE TABLE hyb_probe (pk1 INTEGER, pk2 INTEGER, psk VARCHAR, pv DOUBLE, ptxt VARCHAR)";
+            db.execute(ddlBuild); st.execute(ddlBuild);
+            db.execute(ddlProbe); st.execute(ddlProbe);
+
+            Random rng = new Random(202710);
+            StringBuilder sbBuild = new StringBuilder(1 << 23);
+            for (int i = 0; i < 80_000; i++) {
+                String k1 = (i % 10 == 0) ? "" : String.valueOf((i % 7 == 0) ? rng.nextInt(15_000) : i);
+                String k2 = (i % 10 == 3) ? "" : String.valueOf(rng.nextInt(30));
+                String sk = (i % 10 == 7) ? "" : "HYB_" + ((i % 7 == 0) ? rng.nextInt(12_000) : i);
+                String v = String.valueOf((rng.nextInt(2000) - 1000) * 0.25);
+                String payload = "BP_" + i + "_" + "p".repeat(20 + (i % 21));
+                sbBuild.append(k1).append(',').append(k2).append(',').append(sk).append(',')
+                        .append(v).append(',').append(payload).append('\n');
+            }
+            java.nio.file.Path buildCsv = dir.resolve("hyb_build.csv");
+            java.nio.file.Files.writeString(buildCsv, sbBuild);
+            db.loadCsv("hyb_build", buildCsv, ',', false);
+            st.execute("COPY hyb_build FROM '" + buildCsv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            StringBuilder sbProbe = new StringBuilder(1 << 23);
+            for (int i = 0; i < 120_000; i++) {
+                String pk1 = (i % 11 == 0) ? "" : String.valueOf((i % 5 == 0) ? (200_000 + i) : rng.nextInt(80_000));
+                String pk2 = (i % 13 == 0) ? "" : String.valueOf(rng.nextInt(30));
+                String psk = (i % 12 == 0) ? "" : "HYB_" + ((i % 5 == 0) ? (200_000 + i) : rng.nextInt(80_000));
+                String pv = String.valueOf((rng.nextInt(2000) - 1000) * 0.25);
+                String ptxt = "PR_" + i + "_" + "q".repeat(12 + (i % 16));
+                sbProbe.append(pk1).append(',').append(pk2).append(',').append(psk).append(',')
+                        .append(pv).append(',').append(ptxt).append('\n');
+            }
+            java.nio.file.Path probeCsv = dir.resolve("hyb_probe.csv");
+            java.nio.file.Files.writeString(probeCsv, sbProbe);
+            db.loadCsv("hyb_probe", probeCsv, ',', false);
+            st.execute("COPY hyb_probe FROM '" + probeCsv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            java.nio.file.Path tmpDir = java.nio.file.Path.of(System.getProperty("java.io.tmpdir"));
+            java.util.Set<java.nio.file.Path> beforeSpill = new java.util.HashSet<>();
+            try (var ds = java.nio.file.Files.newDirectoryStream(tmpDir, "duckdbj_spill_*")) {
+                for (var p : ds) beforeSpill.add(p.getFileName());
+            }
+
+            db.setMemoryLimitBytes(6L * 1024 * 1024);
+
+            // Query 1: single INT key join + VARCHAR build & probe payloads (T=4 first to measure Hybrid Grace spill reduction)
+            String q1 = "SELECT COUNT(*), COUNT(payload), COUNT(ptxt), SUM(v + pv) FROM hyb_build, hyb_probe WHERE k1 = pk1";
+            var exp1 = DuckDbCrossCheckTest.runDuckDb(conn, q1);
+            db.resetSpillStats();
+            db.setThreads(4);
+            db.setSimdEnabled(true);
+            QueryResult act1t4 = db.query(q1);
+            long spilled = db.totalSpilledBytes();
+            DuckDbCrossCheckTest.assertResultsMatch(q1 + " [T=4]", exp1, act1t4);
+            assertTrue(spilled > 0, "Expected Hybrid Grace hash join spill under 6 MB memory limit");
+            assertTrue(spilled < 7_500_000L,
+                    "Expected Hybrid Grace to keep resident partitions in RAM and spill < 7.5 MB (baseline full spill 8.82 MB), got " + spilled + " bytes");
+
+            db.setThreads(1);
+            DuckDbCrossCheckTest.assertResultsMatch(q1 + " [T=1]", exp1, db.query(q1));
+
+            // Remaining join shapes across T=1 and T=4
+            String[] queries = {
+                    "SELECT COUNT(*), SUM(v), SUM(pv) FROM hyb_build, hyb_probe WHERE k1 = pk1 AND k2 = pk2 AND v < pv",
+                    "SELECT COUNT(*), COUNT(ptxt), SUM(pv) FROM hyb_build, hyb_probe WHERE sk = psk",
+                    "SELECT COUNT(*) FROM hyb_build, hyb_probe WHERE k1 = pk1 AND pk1 = -999999"
+            };
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    db.setSimdEnabled(true);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, db.query(sql));
+                }
+            }
+
+            java.util.List<java.nio.file.Path> leaked = new java.util.ArrayList<>();
+            try (var ds = java.nio.file.Files.newDirectoryStream(tmpDir, "duckdbj_spill_*")) {
+                for (var p : ds) {
+                    if (!beforeSpill.contains(p.getFileName())) leaked.add(p);
+                }
+            }
+            assertTrue(leaked.isEmpty(), "Spill files leaked: " + leaked);
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testStringColumnVectorExternalBufferAndZeroCopyJoin() throws Exception {
+        // 1. Direct StringColumnVector external buffer semantics: copyAllFrom, reset, setString must not mutate external array
+        byte[] backing = "alpha_beta_gamma".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] backingSnapshot = backing.clone();
+
+        com.duckdbj.vector.StringColumnVector src = new com.duckdbj.vector.StringColumnVector(8);
+        src.setExternalBuffer(backing);
+        src.offsets[0] = 0;  src.lengths[0] = 5; // "alpha"
+        src.offsets[1] = 6;  src.lengths[1] = 4; // "beta"
+        src.offsets[2] = 0;  src.lengths[2] = 0;
+        src.validity.setNull(2, src.capacity);
+        src.offsets[3] = 11; src.lengths[3] = 5; // "gamma"
+
+        com.duckdbj.vector.StringColumnVector dst = new com.duckdbj.vector.StringColumnVector(8);
+        dst.copyAllFrom(src, 4, null);
+        assertEquals("alpha", dst.getString(0));
+        assertEquals("beta", dst.getString(1));
+        assertNull(dst.getString(2));
+        assertEquals("gamma", dst.getString(3));
+
+        // setString after setExternalBuffer must detach instead of mutating backing[]
+        src.setString(0, "OVERWRITTEN_VALUE");
+        assertArrayEquals(backingSnapshot, backing, "setString must not mutate external backing array");
+        assertEquals("OVERWRITTEN_VALUE", src.getString(0));
+
+        // reset after setExternalBuffer must restore owned buffer cleanly
+        src.setExternalBuffer(backing);
+        src.reset();
+        src.setString(0, "DETACHED");
+        assertArrayEquals(backingSnapshot, backing, "reset + setString must not mutate external backing array");
+        assertEquals("DETACHED", src.getString(0));
+
+        // 2. End-to-end SQL joins outputting VARCHAR build payloads (zero-copy view into GROUP BY, LIKE, ORDER BY, COUNT)
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckdbj_extbuf_r10b_");
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String ddlB = "CREATE TABLE eb_b (k INTEGER, txt VARCHAR, v DOUBLE)";
+            String ddlP = "CREATE TABLE eb_p (pk INTEGER, pv DOUBLE)";
+            db.execute(ddlB); st.execute(ddlB);
+            db.execute(ddlP); st.execute(ddlP);
+
+            // > 8192 distinct strings forces HashJoinTable to skip buildPayloadDictionaries so flushBatch uses external buffer view
+            StringBuilder sbB = new StringBuilder(1 << 21);
+            for (int i = 0; i < 20_000; i++) {
+                String txt = (i % 13 == 0) ? "" : ("STR_" + i + "_VAL_" + (i % 97) + "_end");
+                sbB.append(i).append(',').append(txt).append(',').append((i % 50) * 0.5).append('\n');
+            }
+            java.nio.file.Path bCsv = dir.resolve("eb_b.csv");
+            java.nio.file.Files.writeString(bCsv, sbB);
+            db.loadCsv("eb_b", bCsv, ',', false);
+            st.execute("COPY eb_b FROM '" + bCsv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            StringBuilder sbP = new StringBuilder(1 << 21);
+            Random rng = new Random(102030);
+            for (int i = 0; i < 40_000; i++) {
+                int pk = (i % 9 == 0) ? (50_000 + i) : rng.nextInt(20_000);
+                sbP.append(pk).append(',').append((i % 30) * 0.25).append('\n');
+            }
+            java.nio.file.Path pCsv = dir.resolve("eb_p.csv");
+            java.nio.file.Files.writeString(pCsv, sbP);
+            db.loadCsv("eb_p", pCsv, ',', false);
+            st.execute("COPY eb_p FROM '" + pCsv.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+            String[] queries = {
+                    "SELECT COUNT(txt), COUNT(*), SUM(v + pv) FROM eb_b, eb_p WHERE k = pk",
+                    "SELECT txt, COUNT(*) AS c, SUM(pv) AS s FROM eb_b, eb_p WHERE k = pk AND txt LIKE '%_VAL_7_%' GROUP BY txt ORDER BY c DESC, txt ASC LIMIT 20",
+                    "SELECT k, txt, pv FROM eb_b, eb_p WHERE k = pk AND k < 50 ORDER BY k ASC, pv DESC LIMIT 40"
+            };
+            // Exercise both in-memory and spilled Hybrid Grace paths across T=1 and T=4
+            for (long memLimit : new long[]{128L * 1024 * 1024, 2L * 1024 * 1024}) {
+                db.setMemoryLimitBytes(memLimit);
+                for (String sql : queries) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        db.setThreads(t);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [mem=" + memLimit + ",T=" + t + "]", expected, db.query(sql));
+                    }
+                }
+            }
+        } finally {
+            try (var walk = java.nio.file.Files.walk(dir)) {
+                walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                    try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                });
+            }
+        }
+    }
+
+    @Test
+    void testOpenIntHashJoinEdgeCases() throws Exception {
+        // 1. Direct HashJoinTable openIntTable unit check with sentinel keys (-1, 0, MIN_VALUE, MAX_VALUE) and NULLs
+        DataType[] types = {DataType.INTEGER, DataType.INTEGER};
+        com.duckdbj.exec.ColumnarBuffer uniqueBuf = new com.duckdbj.exec.ColumnarBuffer(types, 16);
+        int[] uniqueKeys = {0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, 42, -42, 7};
+        for (int i = 0; i < uniqueKeys.length; i++) {
+            uniqueBuf.intCols[0][i] = uniqueKeys[i];
+            uniqueBuf.intCols[1][i] = i + 100;
+        }
+        uniqueBuf.intCols[0][uniqueKeys.length] = 999;
+        uniqueBuf.setNull(0, uniqueKeys.length);
+        uniqueBuf.intCols[1][uniqueKeys.length] = 999;
+        uniqueBuf.rowCount = uniqueKeys.length + 1;
+
+        com.duckdbj.exec.HashJoinTable htUnique = new com.duckdbj.exec.HashJoinTable(
+                types, new int[]{0}, uniqueBuf, false);
+        assertEquals(com.duckdbj.exec.HashJoinTable.Mode.INT_KEY, htUnique.mode);
+        assertNotNull(htUnique.openIntTable, "Single-threaded INT_KEY table should use openIntTable");
+        assertTrue(htUnique.uniqueIntKeys, "Table with unique non-null keys should set uniqueIntKeys=true");
+        assertEquals(uniqueKeys.length, htUnique.validKeyCount);
+
+        com.duckdbj.exec.ColumnarBuffer dupBuf = new com.duckdbj.exec.ColumnarBuffer(types, 16);
+        int[] dupKeys = {0, -1, Integer.MIN_VALUE, Integer.MAX_VALUE, -1, Integer.MIN_VALUE, 0};
+        for (int i = 0; i < dupKeys.length; i++) {
+            dupBuf.intCols[0][i] = dupKeys[i];
+            dupBuf.intCols[1][i] = i;
+        }
+        dupBuf.rowCount = dupKeys.length;
+        com.duckdbj.exec.HashJoinTable htDup = new com.duckdbj.exec.HashJoinTable(
+                types, new int[]{0}, dupBuf, false);
+        assertEquals(com.duckdbj.exec.HashJoinTable.Mode.INT_KEY, htDup.mode);
+        assertNotNull(htDup.openIntTable);
+        assertFalse(htDup.uniqueIntKeys, "Duplicate keys must set uniqueIntKeys=false");
+
+        // 2. End-to-end SQL parity against DuckDB C++ for unique, duplicate, NULL, and sentinel keys
+        try (java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement();
+             DuckDBJ db = new DuckDBJ(4)) {
+            String[] ddls = {
+                    "CREATE TABLE oi_unique (k INTEGER, v INTEGER)",
+                    "CREATE TABLE oi_dup (k INTEGER, v INTEGER)",
+                    "CREATE TABLE oi_probe (pk INTEGER, pv INTEGER)"
+            };
+            for (String d : ddls) { db.execute(d); st.execute(d); }
+
+            // Unique build keys with extreme sentinel values + NULL (wide range avoids DIRECT_INT)
+            String[] uVals = {
+                    "(0, 10)", "(-1, 20)", "(" + Integer.MIN_VALUE + ", 30)", "(" + Integer.MAX_VALUE + ", 40)",
+                    "(42, 50)", "(-42, 60)", "(NULL, 70)"
+            };
+            for (String v : uVals) {
+                db.execute("INSERT INTO oi_unique VALUES " + v);
+                st.execute("INSERT INTO oi_unique VALUES " + v);
+            }
+
+            // Duplicate build keys with extreme sentinel values + NULL
+            String[] dVals = {
+                    "(0, 1)", "(0, 2)", "(-1, 3)", "(-1, 4)",
+                    "(" + Integer.MIN_VALUE + ", 5)", "(" + Integer.MIN_VALUE + ", 6)",
+                    "(" + Integer.MAX_VALUE + ", 7)", "(NULL, 8)", "(NULL, 9)"
+            };
+            for (String v : dVals) {
+                db.execute("INSERT INTO oi_dup VALUES " + v);
+                st.execute("INSERT INTO oi_dup VALUES " + v);
+            }
+
+            // Probe rows covering all hits, misses, and NULLs (including exact 100% match sequence for probeIdentity)
+            String[] pVals = {
+                    "(0, 100)", "(-1, 200)", "(" + Integer.MIN_VALUE + ", 300)", "(" + Integer.MAX_VALUE + ", 400)",
+                    "(42, 500)", "(-42, 600)", "(999, 700)", "(NULL, 800)", "(-1, 900)"
+            };
+            for (String v : pVals) {
+                db.execute("INSERT INTO oi_probe VALUES " + v);
+                st.execute("INSERT INTO oi_probe VALUES " + v);
+            }
+
+            String[] queries = {
+                    "SELECT COUNT(*), SUM(v), SUM(pv) FROM oi_unique, oi_probe WHERE k = pk",
+                    "SELECT k, v, pv FROM oi_unique, oi_probe WHERE k = pk ORDER BY k ASC, pv ASC",
+                    "SELECT COUNT(*), SUM(v), SUM(pv) FROM oi_dup, oi_probe WHERE k = pk",
+                    "SELECT k, v, pv FROM oi_dup, oi_probe WHERE k = pk ORDER BY k ASC, v ASC, pv ASC",
+                    "SELECT COUNT(*), SUM(v), SUM(pv) FROM oi_unique, oi_probe WHERE k = pk AND pk IS NOT NULL AND pk <> 999"
+            };
+            for (String sql : queries) {
+                var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                for (int t : new int[]{1, 4}) {
+                    db.setThreads(t);
+                    DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, db.query(sql));
+                }
+            }
+        }
+    }
 }
 
 

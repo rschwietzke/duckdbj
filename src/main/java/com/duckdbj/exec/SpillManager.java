@@ -1,6 +1,7 @@
 package com.duckdbj.exec;
 
 import com.duckdbj.types.DataType;
+import com.duckdbj.vector.DataChunk;
 import com.duckdbj.vector.VectorConstants;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -594,12 +595,152 @@ public final class SpillManager {
         dst.rowCount = n;
     }
 
+    private static void decodeBlockIntoChunk(ByteBuffer in, DataChunk chunk, DataType[] types, int n) {
+        chunk.reset();
+        chunk.count = n;
+        for (int c = 0; c < types.length; c++) {
+            com.duckdbj.vector.ColumnVector v = chunk.vectors[c];
+            byte hasNulls = in.get();
+            if (hasNulls != 0) {
+                int nullWords = in.getInt();
+                v.validity.ensureAllocated(Math.max(n, v.capacity));
+                v.validity.allValid = false;
+                in.asLongBuffer().get(v.validity.bits, 0, nullWords);
+                in.position(in.position() + (nullWords << 3));
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    in.asIntBuffer().get(((com.duckdbj.vector.IntColumnVector) v).data, 0, n);
+                    in.position(in.position() + (n << 2));
+                }
+                case BIGINT -> {
+                    in.asLongBuffer().get(((com.duckdbj.vector.LongColumnVector) v).data, 0, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case DOUBLE -> {
+                    in.asDoubleBuffer().get(((com.duckdbj.vector.DoubleColumnVector) v).data, 0, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case BOOLEAN -> in.get(((com.duckdbj.vector.BooleanColumnVector) v).data, 0, n);
+                case VARCHAR -> {
+                    com.duckdbj.vector.StringColumnVector sv = (com.duckdbj.vector.StringColumnVector) v;
+                    sv.isDictionaryEncoded = false;
+                    int[] vl = sv.lengths;
+                    int[] vo = sv.offsets;
+                    in.asIntBuffer().get(vl, 0, n);
+                    in.position(in.position() + (n << 2));
+                    int pos = 0;
+                    for (int i = 0; i < n; i++) {
+                        vo[i] = pos;
+                        pos += vl[i];
+                    }
+                    int totalBytes = in.getInt();
+                    sv.ensureByteCapacity(totalBytes);
+                    if (totalBytes > 0) {
+                        in.get(sv.bytes, 0, totalBytes);
+                    }
+                    sv.bytesUsed = totalBytes;
+                }
+            }
+        }
+    }
+
+    private static void decodeBlockAppend(ByteBuffer in, ColumnarBuffer dst, DataType[] types) {
+        int n = in.getInt();
+        if (n == 0) return;
+        int base = dst.rowCount;
+        dst.ensureCapacity(base + n);
+        for (int c = 0; c < types.length; c++) {
+            byte hasNulls = in.get();
+            if (hasNulls != 0) {
+                int nullWords = in.getInt();
+                int needWords = (base + n + 63) >>> 6;
+                int capWords = (Math.max(base + n, VectorConstants.STANDARD_VECTOR_SIZE) + 63) >>> 6;
+                long[] nb = dst.nullBits[c];
+                if (nb == null || nb.length < Math.max(needWords, capWords)) {
+                    int newLen = Math.max(needWords, capWords);
+                    if (nb == null) {
+                        nb = new long[newLen];
+                        Arrays.fill(nb, -1L);
+                    } else {
+                        int oldLen = nb.length;
+                        nb = Arrays.copyOf(nb, newLen);
+                        Arrays.fill(nb, oldLen, newLen, -1L);
+                    }
+                    dst.nullBits[c] = nb;
+                }
+                if ((base & 63) == 0) {
+                    int wOff = base >>> 6;
+                    in.asLongBuffer().get(nb, wOff, nullWords);
+                    in.position(in.position() + (nullWords << 3));
+                    int remBits = n & 63;
+                    if (remBits != 0 && nullWords > 0) {
+                        nb[wOff + nullWords - 1] |= (-1L << remBits);
+                    }
+                } else {
+                    for (int wi = 0; wi < nullWords; wi++) {
+                        long w = in.getLong();
+                        if (w != -1L) {
+                            int rowBase = wi << 6;
+                            long inv = ~w;
+                            while (inv != 0L) {
+                                int bit = Long.numberOfTrailingZeros(inv);
+                                int i = rowBase + bit;
+                                if (i >= n) break;
+                                int abs = base + i;
+                                nb[abs >>> 6] &= ~(1L << (abs & 63));
+                                inv &= (inv - 1L);
+                            }
+                        }
+                    }
+                }
+            }
+            switch (types[c]) {
+                case INTEGER, DATE -> {
+                    in.asIntBuffer().get(dst.intCols[c], base, n);
+                    in.position(in.position() + (n << 2));
+                }
+                case BIGINT -> {
+                    in.asLongBuffer().get(dst.longCols[c], base, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case DOUBLE -> {
+                    in.asDoubleBuffer().get(dst.doubleCols[c], base, n);
+                    in.position(in.position() + (n << 3));
+                }
+                case BOOLEAN -> in.get(dst.boolCols[c], base, n);
+                case VARCHAR -> {
+                    int[] sl = dst.strLengths[c];
+                    int[] so = dst.strOffsets[c];
+                    in.asIntBuffer().get(sl, base, n);
+                    in.position(in.position() + (n << 2));
+                    int byteBase = dst.strBytesUsed[c];
+                    int pos = byteBase;
+                    for (int i = 0; i < n; i++) {
+                        so[base + i] = pos;
+                        pos += sl[base + i];
+                    }
+                    int totalBytes = in.getInt();
+                    dst.ensureStringCapacity(c, byteBase + totalBytes);
+                    if (totalBytes > 0) {
+                        in.get(dst.strBytes[c], byteBase, totalBytes);
+                    }
+                    dst.strBytesUsed[c] = byteBase + totalBytes;
+                }
+            }
+        }
+        dst.rowCount = base + n;
+    }
+
     public static final class PartitionedSpillFile implements AutoCloseable {
         private final DataType[] types;
         private final Path tempPath;
         private final FileChannel ch;
         private final ExecutionContext ctx;
         private final List<long[]>[] partBlocks;
+        private final int[] partRowCounts;
+        private final long[] partTotalBytes;
+        private final long[][] partStrBytes;
         private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
         private long writePos;
         private volatile boolean closed;
@@ -611,6 +752,9 @@ public final class SpillManager {
             this.ch = ch;
             this.ctx = ctx;
             this.partBlocks = new List[numPartitions];
+            this.partRowCounts = new int[numPartitions];
+            this.partTotalBytes = new long[numPartitions];
+            this.partStrBytes = new long[numPartitions][types.length];
             for (int i = 0; i < numPartitions; i++) {
                 this.partBlocks[i] = new ArrayList<>();
             }
@@ -618,6 +762,18 @@ public final class SpillManager {
 
         public Path tempPath() {
             return tempPath;
+        }
+
+        public synchronized int partitionRowCount(int p) {
+            return partRowCounts[p];
+        }
+
+        public synchronized long partitionBytes(int p) {
+            return partTotalBytes[p];
+        }
+
+        public synchronized int partitionStrBytes(int p, int col) {
+            return (int) Math.min(Integer.MAX_VALUE - 16L, partStrBytes[p][col]);
         }
 
         public long appendPartition(int p, ColumnarBuffer buf) {
@@ -636,6 +792,13 @@ public final class SpillManager {
                     start = writePos;
                     writePos += len;
                     partBlocks[p].add(new long[]{start, len});
+                    partRowCounts[p] += buf.rowCount;
+                    partTotalBytes[p] += len;
+                    for (int c = 0; c < types.length; c++) {
+                        if (types[c] == DataType.VARCHAR) {
+                            partStrBytes[p][c] += buf.strBytesUsed[c];
+                        }
+                    }
                 }
                 long pos = start;
                 while (bb.hasRemaining()) {
@@ -656,6 +819,23 @@ public final class SpillManager {
             return blocks != null && !blocks.isEmpty();
         }
 
+        private ByteBuffer readBlockAt(int p, long off, int len, ByteBuffer readBuf) throws IOException {
+            if (readBuf == null || readBuf.capacity() < len) {
+                readBuf = ByteBuffer.allocate(Math.max(IO_BUF_BYTES, len)).order(ByteOrder.LITTLE_ENDIAN);
+            }
+            readBuf.clear().limit(len);
+            long pos = off;
+            while (readBuf.hasRemaining()) {
+                int n = ch.read(readBuf, pos);
+                if (n < 0) {
+                    throw new IOException("Unexpected EOF reading spilled partition " + p + " at offset " + pos);
+                }
+                pos += n;
+            }
+            readBuf.flip();
+            return readBuf;
+        }
+
         public void readPartition(int p, Consumer<ColumnarBuffer> blockConsumer) {
             List<long[]> blocks;
             synchronized (this) {
@@ -670,26 +850,89 @@ public final class SpillManager {
                 ColumnarBuffer dst = new ColumnarBuffer(types, VectorConstants.STANDARD_VECTOR_SIZE);
                 for (int i = 0; i < blocks.size(); i++) {
                     long[] blk = blocks.get(i);
-                    long off = blk[0];
-                    int len = (int) blk[1];
-                    if (readBuf.capacity() < len) {
-                        readBuf = ByteBuffer.allocate(len).order(ByteOrder.LITTLE_ENDIAN);
-                    }
-                    readBuf.clear().limit(len);
-                    long pos = off;
-                    while (readBuf.hasRemaining()) {
-                        int n = ch.read(readBuf, pos);
-                        if (n < 0) {
-                            throw new IOException("Unexpected EOF reading spilled partition " + p + " at offset " + pos);
-                        }
-                        pos += n;
-                    }
-                    readBuf.flip();
+                    readBuf = readBlockAt(p, blk[0], (int) blk[1], readBuf);
                     decodeBlock(readBuf, dst, types);
                     if (dst.rowCount > 0) {
                         blockConsumer.accept(dst);
                     }
                 }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed reading spilled partition " + p, e);
+            } finally {
+                rwLock.readLock().unlock();
+            }
+        }
+
+        public void readPartitionInto(int p, ColumnarBuffer dst, ByteBuffer[] readBufHolder) {
+            List<long[]> blocks;
+            int totalRows;
+            int[] strTotals = new int[types.length];
+            synchronized (this) {
+                List<long[]> src = partBlocks[p];
+                if (src == null || src.isEmpty()) return;
+                blocks = new ArrayList<>(src);
+                totalRows = partRowCounts[p];
+                for (int c = 0; c < types.length; c++) {
+                    if (types[c] == DataType.VARCHAR) {
+                        strTotals[c] = (int) Math.min(Integer.MAX_VALUE - 16L, partStrBytes[p][c]);
+                    }
+                }
+            }
+            rwLock.readLock().lock();
+            try {
+                if (closed) return;
+                ByteBuffer readBuf = readBufHolder[0];
+                dst.ensureCapacity(dst.rowCount + totalRows);
+                for (int c = 0; c < types.length; c++) {
+                    if (types[c] == DataType.VARCHAR && strTotals[c] > 0) {
+                        dst.ensureStringCapacity(c, dst.strBytesUsed[c] + strTotals[c]);
+                    }
+                }
+                for (int i = 0; i < blocks.size(); i++) {
+                    long[] blk = blocks.get(i);
+                    readBuf = readBlockAt(p, blk[0], (int) blk[1], readBuf);
+                    decodeBlockAppend(readBuf, dst, types);
+                }
+                readBufHolder[0] = readBuf;
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed reading spilled partition " + p, e);
+            } finally {
+                rwLock.readLock().unlock();
+            }
+        }
+
+        public void readPartitionAsChunks(int p, DataChunk chunk, ByteBuffer[] readBufHolder,
+                                          Consumer<DataChunk> chunkConsumer) {
+            List<long[]> blocks;
+            synchronized (this) {
+                List<long[]> src = partBlocks[p];
+                if (src == null || src.isEmpty()) return;
+                blocks = new ArrayList<>(src);
+            }
+            rwLock.readLock().lock();
+            try {
+                if (closed) return;
+                ByteBuffer readBuf = readBufHolder[0];
+                ColumnarBuffer fallback = null;
+                int vecCap = chunk.vectors.length > 0 ? chunk.vectors[0].capacity : VectorConstants.STANDARD_VECTOR_SIZE;
+                for (int i = 0; i < blocks.size(); i++) {
+                    long[] blk = blocks.get(i);
+                    readBuf = readBlockAt(p, blk[0], (int) blk[1], readBuf);
+                    int n = readBuf.getInt(0);
+                    if (n == 0) continue;
+                    if (n <= vecCap) {
+                        readBuf.position(4);
+                        decodeBlockIntoChunk(readBuf, chunk, types, n);
+                        chunkConsumer.accept(chunk);
+                    } else {
+                        if (fallback == null) {
+                            fallback = new ColumnarBuffer(types, n);
+                        }
+                        decodeBlock(readBuf, fallback, types);
+                        fallback.emitToConsumer(chunkConsumer::accept, chunk);
+                    }
+                }
+                readBufHolder[0] = readBuf;
             } catch (IOException e) {
                 throw new UncheckedIOException("Failed reading spilled partition " + p, e);
             } finally {

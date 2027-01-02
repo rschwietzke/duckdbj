@@ -101,14 +101,38 @@ public final class PhysicalPlanner {
             case LogicalPlan.HashJoin j -> {
                 // 1. Execute BUILD side pipeline to completion first
                 PipelineChain buildChain = buildPipeline(j.build(), ctx);
-                HashJoinBuildSink buildSink = new HashJoinBuildSink(j.build().outputTypes(), j.buildKeyCols());
+                long estBuildBytes = (buildChain.operators.isEmpty() && buildChain.source instanceof TableScanSource tss)
+                        ? tss.estimateUnfilteredBuildBytes()
+                        : -1L;
+                long estBuildRows = (buildChain.operators.isEmpty() && buildChain.source instanceof TableScanSource tss)
+                        ? tss.unfilteredRowCount()
+                        : -1L;
+                HashJoinBuildSink buildSink = new HashJoinBuildSink(
+                        j.build().outputTypes(), j.buildKeyCols(), estBuildBytes, estBuildRows);
                 PipelineExecutor.execute(buildChain.source, buildChain.operators, buildSink, ctx);
 
                 if (buildSink.isSpilled()) {
                     SpillManager.PartitionedSpillFile buildSpill = buildSink.buildSpillFile();
+                    HashJoinTable resTable = buildSink.residentTable();
+                    int resCount = buildSink.residentCount();
                     PipelineChain probeChain = buildPipeline(j.probe(), ctx);
+                    if (!(probeChain.source instanceof GraceHashJoin.HybridProbePhaseSource)) {
+                        GraceHashJoin.HybridProbePhaseSource hybrid;
+                        try {
+                            hybrid = new GraceHashJoin.HybridProbePhaseSource(
+                                    probeChain.source, probeChain.operators, buildSpill,
+                                    resTable, resCount,
+                                    j.build().outputTypes(), j.buildKeyCols(),
+                                    j.probe().outputTypes(), j.probeKeyCols(),
+                                    j.outputTypes(), j.residualFilter(), ctx);
+                        } catch (Throwable t) {
+                            buildSpill.close();
+                            throw t;
+                        }
+                        yield new PipelineChain(hybrid, new ArrayList<>());
+                    }
                     GraceHashJoin.ProbeSpillSink probeSink = new GraceHashJoin.ProbeSpillSink(
-                            buildSpill, j.probe().outputTypes(), j.probeKeyCols());
+                            buildSpill, resTable, resCount, j.probe().outputTypes(), j.probeKeyCols());
                     try {
                         PipelineExecutor.execute(probeChain.source, probeChain.operators, probeSink, ctx);
                     } catch (Throwable t) {
@@ -116,7 +140,7 @@ public final class PhysicalPlanner {
                         throw t;
                     }
                     yield new PipelineChain(new GraceHashJoin.GraceJoinSource(
-                            buildSpill, probeSink.probeSpillFile(),
+                            buildSpill, probeSink.probeSpillFile(), 0, resTable, resCount,
                             j.build().outputTypes(), j.buildKeyCols(),
                             j.probe().outputTypes(), j.probeKeyCols(),
                             j.outputTypes(), j.residualFilter()), new ArrayList<>());
