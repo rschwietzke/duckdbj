@@ -1967,6 +1967,430 @@ class SqlAndEngineUnitTest {
             java.nio.file.Files.deleteIfExists(tmp);
         }
     }
+
+    @Test
+    void testWordHashBytesMatchesInline16AndPrefixTieBreakTopN() throws Exception {
+        // 1. Exhaustive hashBytes == hashInline16 for lengths 0..16 with non-zero offset, high bytes, 0x00, UTF-8
+        byte[] padded = new byte[64];
+        Random rng = new Random(505L);
+        for (int len = 0; len <= 16; len++) {
+            Arrays.fill(padded, (byte) 0xAA);
+            for (int i = 0; i < len; i++) {
+                padded[3 + i] = (i % 3 == 0) ? (byte) 0x00 : (byte) (0x80 + ((i * 19 + len) & 0x7F));
+            }
+            long hBytes = com.duckdbj.vector.StringColumnVector.hashBytes(padded, 3, len);
+            long f8 = com.duckdbj.exec.HashAggregateSink.loadFirst8(padded, 3, len);
+            long l8 = com.duckdbj.exec.HashAggregateSink.loadLast8(padded, 3, len);
+            long hInline = com.duckdbj.vector.StringColumnVector.hashInline16(f8, l8, len);
+            assertEquals(hBytes, hInline, "hashBytes vs hashInline16 mismatch at len=" + len);
+
+            rng.nextBytes(padded);
+            long hBytesR = com.duckdbj.vector.StringColumnVector.hashBytes(padded, 7, len);
+            long f8R = com.duckdbj.exec.HashAggregateSink.loadFirst8(padded, 7, len);
+            long l8R = com.duckdbj.exec.HashAggregateSink.loadLast8(padded, 7, len);
+            assertEquals(hBytesR, com.duckdbj.vector.StringColumnVector.hashInline16(f8R, l8R, len),
+                    "random hashInline16 mismatch at len=" + len);
+        }
+        byte[] utf = "héllo_wörld!é".getBytes(StandardCharsets.UTF_8);
+        assertTrue(utf.length <= 16);
+        assertEquals(
+                com.duckdbj.vector.StringColumnVector.hashBytes(utf, 0, utf.length),
+                com.duckdbj.vector.StringColumnVector.hashInline16(
+                        com.duckdbj.exec.HashAggregateSink.loadFirst8(utf, 0, utf.length),
+                        com.duckdbj.exec.HashAggregateSink.loadLast8(utf, 0, utf.length),
+                        utf.length));
+
+        // 2. Long strings (>16B) differing at byte 0, middle byte, or last byte must produce distinct hashes
+        for (int len : new int[]{17, 24, 31, 32, 64}) {
+            byte[] base = new byte[len];
+            for (int i = 0; i < len; i++) base[i] = (byte) ('a' + (i % 26));
+            long hBase = com.duckdbj.vector.StringColumnVector.hashBytes(base, 0, len);
+            for (int pos : new int[]{0, len / 2, len - 1}) {
+                byte[] mod = base.clone();
+                mod[pos] ^= 1;
+                long hMod = com.duckdbj.vector.StringColumnVector.hashBytes(mod, 0, len);
+                assertNotEquals(hBase, hMod, "hashBytes collision len=" + len + " pos=" + pos);
+            }
+        }
+
+        // 3. TopN prefix tie-break cross-check (50,000 rows, all tying on cnt=1)
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddl = "CREATE TABLE tie_t (k VARCHAR, v INTEGER)";
+            db.execute(ddl); st.execute(ddl);
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckj_r5_tie_");
+            try {
+                StringBuilder sb = new StringBuilder(50_000 * 24);
+                for (int i = 0; i < 50_000; i++) {
+                    String s;
+                    if (i % 500 == 0) s = ""; // NULL
+                    else if (i % 13 == 0) s = "a" + (i % 99); // < 8 bytes
+                    else if (i % 11 == 0) s = String.format(java.util.Locale.ROOT, "e%07d", i); // == 8 bytes
+                    else if (i % 7 == 0) s = String.format(java.util.Locale.ROOT, "PREFIX01_%06d", i); // shared 8B prefix, > 8B
+                    else s = String.format(java.util.Locale.ROOT, "k%09d", i); // len 10
+                    sb.append(s).append(',').append(i).append('\n');
+                }
+                java.nio.file.Path f = dir.resolve("tie.csv");
+                java.nio.file.Files.writeString(f, sb);
+                db.loadCsv("tie_t", f, ',', false);
+                st.execute("COPY tie_t FROM '" + f.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                String[] queries = {
+                        "SELECT k, COUNT(*) AS cnt FROM tie_t GROUP BY k ORDER BY cnt DESC, k ASC NULLS FIRST LIMIT 25",
+                        "SELECT k, COUNT(*) AS cnt FROM tie_t GROUP BY k ORDER BY cnt DESC, k ASC NULLS LAST LIMIT 25",
+                        "SELECT k, COUNT(*) AS cnt FROM tie_t GROUP BY k ORDER BY cnt DESC, k DESC NULLS FIRST LIMIT 25",
+                        "SELECT k, COUNT(*) AS cnt FROM tie_t GROUP BY k ORDER BY cnt DESC, k DESC NULLS LAST LIMIT 25"
+                };
+                for (String sql : queries) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        db.setThreads(t);
+                        db.setSimdEnabled(true);
+                        QueryResult actual = db.query(sql);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                    }
+                }
+            } finally {
+                try (var walk = java.nio.file.Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    void testOneStrInlineDirectRadixAggParityAndMixedLenFallback() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddl = "CREATE TABLE s1 (id3 VARCHAR, v1 INTEGER, v2 INTEGER, v3 DOUBLE)";
+            db.execute(ddl); st.execute(ddl);
+            String ddlNn = "CREATE TABLE s1_nn (id3 VARCHAR, v1 INTEGER, v2 INTEGER, v3 DOUBLE)";
+            db.execute(ddlNn); st.execute(ddlNn);
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckj_r5_s1_");
+            try {
+                // s1: mixed lengths 0..16, >16B overflow in same chunks, NULL keys, NULL v1/v2/v3
+                StringBuilder sb = new StringBuilder(35_000 * 36);
+                for (int i = 0; i < 35_000; i++) {
+                    int g = i % 22_000;
+                    String key;
+                    if (i % 101 == 0) key = ""; // NULL key
+                    else if (g == 1) key = "x";
+                    else if (g == 2) key = "len8key!";
+                    else if (g == 3) key = "0123456789abcdef"; // len 16
+                    else if (g % 19 == 0) key = "LONG_OVERFLOW_PFX_" + g + "_END12345"; // > 16B
+                    else if (g % 23 == 0) key = "s" + g; // len 2..6
+                    else key = String.format(java.util.Locale.ROOT, "id%010d", g); // len 12
+                    String v1 = (i % 37 == 0) ? "" : String.valueOf((i % 100) + 1);
+                    String v2 = (i % 41 == 0) ? "" : String.valueOf((i % 50) + 1);
+                    String v3 = (i % 43 == 0) ? "" : String.valueOf((i % 29) * 0.5);
+                    sb.append(key).append(',').append(v1).append(',').append(v2).append(',').append(v3).append('\n');
+                }
+                java.nio.file.Path f1 = dir.resolve("s1.csv");
+                java.nio.file.Files.writeString(f1, sb);
+                db.loadCsv("s1", f1, ',', false);
+                st.execute("COPY s1 FROM '" + f1.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                // s1_nn: pure non-null 35,000 rows (exercises direct inline-16B ring buffer fast path)
+                StringBuilder sbNn = new StringBuilder(35_000 * 28);
+                for (int i = 0; i < 35_000; i++) {
+                    int g = i % 22_000;
+                    String key = (g % 17 == 0)
+                            ? "OVERFLOW_MIX_" + g + "_TAIL987654321"
+                            : String.format(java.util.Locale.ROOT, "id%010d", g);
+                    sbNn.append(key).append(',').append((i % 100) + 1).append(',').append((i % 50) + 1)
+                        .append(',').append((i % 29) * 0.25).append('\n');
+                }
+                java.nio.file.Path fNn = dir.resolve("s1_nn.csv");
+                java.nio.file.Files.writeString(fNn, sbNn);
+                db.loadCsv("s1_nn", fNn, ',', false);
+                st.execute("COPY s1_nn FROM '" + fNn.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                String[] queries = {
+                        "SELECT id3, SUM(v1) AS v1, AVG(v3) AS v3 FROM s1 GROUP BY id3 ORDER BY v1 DESC NULLS LAST, id3 ASC NULLS FIRST LIMIT 20",
+                        "SELECT id3, MAX(v1) - MIN(v2) AS range_v1_v2 FROM s1 GROUP BY id3 ORDER BY range_v1_v2 DESC NULLS LAST, id3 ASC NULLS FIRST LIMIT 20",
+                        "SELECT id3, COUNT(*) AS cnt FROM s1 GROUP BY id3 ORDER BY cnt DESC, id3 ASC NULLS FIRST LIMIT 25",
+                        "SELECT DISTINCT id3 FROM s1 ORDER BY id3 ASC NULLS FIRST LIMIT 200",
+                        "SELECT id3, SUM(v1) AS v1, AVG(v3) AS v3 FROM s1_nn GROUP BY id3 ORDER BY v1 DESC, id3 ASC LIMIT 20",
+                        "SELECT id3, MAX(v1) - MIN(v2) AS range_v1_v2 FROM s1_nn GROUP BY id3 ORDER BY range_v1_v2 DESC, id3 ASC LIMIT 20",
+                        "SELECT id3, COUNT(*) AS cnt FROM s1_nn GROUP BY id3 ORDER BY cnt DESC, id3 ASC LIMIT 20",
+                        "SELECT id3, SUM(v1) AS v1, AVG(v3) AS v3 FROM s1_nn GROUP BY id3 ORDER BY id3 ASC"
+                };
+                for (String sql : queries) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        for (boolean simd : new boolean[]{false, true}) {
+                            db.setThreads(t);
+                            db.setSimdEnabled(simd);
+                            QueryResult actual = db.query(sql);
+                            DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + ", simd=" + simd + "]", expected, actual);
+                        }
+                    }
+                }
+            } finally {
+                try (var walk = java.nio.file.Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    void testPackedBlockMultiKeyAggParityWithNullsOverflowAndRehash() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddlA = "CREATE TABLE pk_nn (id1 VARCHAR, id2 VARCHAR, id3 VARCHAR, id4 INTEGER, id5 INTEGER, id6 INTEGER, v3 DOUBLE)";
+            String ddlB = "CREATE TABLE pk_mix (id1 VARCHAR, id2 VARCHAR, id3 VARCHAR, id4 INTEGER, id5 INTEGER, id6 INTEGER, v3 DOUBLE)";
+            db.execute(ddlA); st.execute(ddlA);
+            db.execute(ddlB); st.execute(ddlB);
+
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckj_r5_pk_");
+            try {
+                // Table A (all_nn): 50,000 rows, id1/id2 dict <= 100, id3 flat len 12, > 25,000 distinct groups (multiple blocks + rehashes)
+                StringBuilder sbA = new StringBuilder(50_000 * 48);
+                Random rng = new Random(606L);
+                for (int i = 0; i < 50_000; i++) {
+                    int g = (i < 35_000) ? i : rng.nextInt(35_000);
+                    String id1 = String.format(java.util.Locale.ROOT, "id%03d", (g % 80) + 1);
+                    String id2 = String.format(java.util.Locale.ROOT, "id%03d", ((g * 7) % 80) + 1);
+                    String id3 = String.format(java.util.Locale.ROOT, "id%010d", g + 1);
+                    int id4 = (g % 97) + 1;
+                    int id5 = ((g * 3) % 89) + 1;
+                    int id6 = (g % 25_000) + 1;
+                    double v3 = ((i % 31) + 1) * 0.25;
+                    sbA.append(id1).append(',').append(id2).append(',').append(id3).append(',')
+                       .append(id4).append(',').append(id5).append(',').append(id6).append(',')
+                       .append(v3).append('\n');
+                }
+                java.nio.file.Path fA = dir.resolve("pk_nn.csv");
+                java.nio.file.Files.writeString(fA, sbA);
+                db.loadCsv("pk_nn", fA, ',', false);
+                st.execute("COPY pk_nn FROM '" + fA.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                // Table B (mixed): first 30,000 rows non-null <=16B; last 20,000 introduce NULL keys in every col,
+                // NULL v3 on existing & brand-new all-NULL groups, and >16B strings with shared first-8 and last-8 bytes
+                StringBuilder sbB = new StringBuilder(50_000 * 56);
+                for (int i = 0; i < 30_000; i++) {
+                    int g = i;
+                    sbB.append(String.format(java.util.Locale.ROOT, "id%03d", (g % 50) + 1)).append(',')
+                       .append(String.format(java.util.Locale.ROOT, "id%03d", (g % 40) + 1)).append(',')
+                       .append(String.format(java.util.Locale.ROOT, "id%010d", g + 1)).append(',')
+                       .append(g % 20).append(',').append(g % 30).append(',').append(g)
+                       .append(',').append(((i % 19) + 1) * 0.5).append('\n');
+                }
+                for (int i = 0; i < 20_000; i++) {
+                    int g = i;
+                    String id1, id2, id3, id4, id5, id6, v3;
+                    if (i < 500) {
+                        id1 = "id001"; id2 = "id002"; id3 = String.format(java.util.Locale.ROOT, "allnull%05d", i);
+                        id4 = "99"; id5 = "99"; id6 = String.valueOf(900_000 + i); v3 = "";
+                    } else if (i % 17 == 0) {
+                        id1 = "id003"; id2 = "id004";
+                        id3 = "SAMEPFX8_MID_" + (i % 2000) + "_SAMESFX8";
+                        id4 = "5"; id5 = "6"; id6 = String.valueOf(i % 2000);
+                        v3 = (i % 34 == 0) ? "" : "1.25";
+                    } else if (i % 23 == 0) {
+                        id1 = ""; id2 = "id002"; id3 = "k_" + (i % 5000);
+                        id4 = String.valueOf(g % 20); id5 = String.valueOf(g % 30); id6 = String.valueOf(g % 5000); v3 = "2.5";
+                    } else if (i % 29 == 0) {
+                        id1 = "id001"; id2 = ""; id3 = "k_" + (i % 5000);
+                        id4 = ""; id5 = String.valueOf(g % 30); id6 = String.valueOf(g % 5000); v3 = "3.0";
+                    } else if (i % 31 == 0) {
+                        id1 = "id001"; id2 = "id002"; id3 = "";
+                        id4 = String.valueOf(g % 20); id5 = ""; id6 = ""; v3 = "";
+                    } else {
+                        id1 = String.format(java.util.Locale.ROOT, "id%03d", (g % 50) + 1);
+                        id2 = String.format(java.util.Locale.ROOT, "id%03d", (g % 40) + 1);
+                        id3 = String.format(java.util.Locale.ROOT, "id%010d", g + 1);
+                        id4 = String.valueOf(g % 20);
+                        id5 = String.valueOf(g % 30);
+                        id6 = String.valueOf(g);
+                        v3 = (i % 3 == 0) ? "" : "0.75";
+                    }
+                    sbB.append(id1).append(',').append(id2).append(',').append(id3).append(',')
+                       .append(id4).append(',').append(id5).append(',').append(id6).append(',')
+                       .append(v3).append('\n');
+                }
+                java.nio.file.Path fB = dir.resolve("pk_mix.csv");
+                java.nio.file.Files.writeString(fB, sbB);
+                db.loadCsv("pk_mix", fB, ',', false);
+                st.execute("COPY pk_mix FROM '" + fB.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                String[] queries = {
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_nn GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY cnt DESC, id3 ASC, id1 ASC, id2 ASC, id4 ASC, id5 ASC, id6 ASC LIMIT 25
+                        """,
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_nn GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY v3 DESC, id3 ASC, id1 ASC, id2 ASC, id4 ASC, id5 ASC, id6 ASC LIMIT 25
+                        """,
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_nn GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY id1 ASC, id2 ASC, id3 ASC, id4 ASC, id5 ASC, id6 ASC LIMIT 5000
+                        """,
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_mix GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY cnt DESC, id3 ASC NULLS FIRST, id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST, id6 ASC NULLS FIRST LIMIT 25
+                        """,
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_mix GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY v3 DESC NULLS LAST, id3 ASC NULLS FIRST, id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST, id6 ASC NULLS FIRST LIMIT 25
+                        """,
+                        """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM pk_mix GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id3 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST, id6 ASC NULLS FIRST LIMIT 5000
+                        """
+                };
+                for (String sql : queries) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        db.setThreads(t);
+                        db.setSimdEnabled(true);
+                        QueryResult actual = db.query(sql);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                    }
+                }
+            } finally {
+                try (var walk = java.nio.file.Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    void testBlockPoolDirtyReuseAndTwoPhaseHighUniquenessPackedAgg() throws Exception {
+        try (DuckDBJ db = new DuckDBJ(4);
+             java.sql.Connection conn = java.sql.DriverManager.getConnection("jdbc:duckdb:");
+             java.sql.Statement st = conn.createStatement()) {
+            String ddlA = "CREATE TABLE r5b_a (id1 VARCHAR, id2 VARCHAR, id3 VARCHAR, id4 INTEGER, id5 INTEGER, id6 INTEGER, v1 INTEGER, v2 INTEGER, v3 DOUBLE)";
+            String ddlB = "CREATE TABLE r5b_b (id1 VARCHAR, id2 VARCHAR, id3 VARCHAR, id4 INTEGER, id5 INTEGER, id6 INTEGER, v1 INTEGER, v2 INTEGER, v3 DOUBLE)";
+            db.execute(ddlA); st.execute(ddlA);
+            db.execute(ddlB); st.execute(ddlB);
+
+            java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("duckj_r5b_");
+            try {
+                // Table A: 25,000 rows, high-uniqueness (>20,000 unique 6-key groups), dict id1/id2, 12-byte flat id3,
+                // all-negative v1/v2 for G7 MAX/MIN correctness (detects bogus 0-init!).
+                StringBuilder sbA = new StringBuilder(25_000 * 56);
+                for (int i = 0; i < 25_000; i++) {
+                    int g3 = i < 22_000 ? i : (i % 1_000);
+                    String id1 = "id" + String.format("%03d", i % 10);
+                    String id2 = "id" + String.format("%03d", (i / 10) % 10);
+                    String id3 = "id" + String.format("%010d", g3);
+                    int id4 = i % 100;
+                    int id5 = (i * 3) % 100;
+                    int id6 = i;
+                    int v1 = -1000 + (i % 500);
+                    int v2 = -2000 + ((i * 7) % 500);
+                    double v3 = (i % 17) * 1.25 + 0.5;
+                    sbA.append(id1).append(',').append(id2).append(',').append(id3).append(',')
+                            .append(id4).append(',').append(id5).append(',').append(id6).append(',')
+                            .append(v1).append(',').append(v2).append(',').append(v3).append('\n');
+                }
+                java.nio.file.Path fA = dir.resolve("r5b_a.csv");
+                java.nio.file.Files.writeString(fA, sbA);
+                db.loadCsv("r5b_a", fA, ',', false);
+                st.execute("COPY r5b_a FROM '" + fA.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                // Table B: dirty-block-reuse torture test — all-NULL v3 groups, mixed NULL/non-NULL v3, NULL keys,
+                // >16B id3 overflow strings, and all-negative v1/v2 with NULL v1/v2 groups.
+                StringBuilder sbB = new StringBuilder(25_000 * 68);
+                for (int i = 0; i < 25_000; i++) {
+                    String id1 = (i % 29 == 0) ? "" : "id" + String.format("%03d", i % 8);
+                    String id2 = (i % 31 == 0) ? "" : "id" + String.format("%03d", (i / 8) % 8);
+                    String id3 = (i % 37 == 0) ? ""
+                            : (i % 13 == 0 ? ("overflow_r5b_string_" + String.format("%06d", i % 2000))
+                            : ("id" + String.format("%010d", i % 21_000)));
+                    String id4 = (i % 41 == 0) ? "" : String.valueOf(i % 50);
+                    String id5 = (i % 43 == 0) ? "" : String.valueOf((i * 5) % 50);
+                    String id6 = (i % 47 == 0) ? "" : String.valueOf(i % 21_000);
+                    String v1 = (i % 19 == 0 || i < 400) ? "" : String.valueOf(-1000 + (i % 400));
+                    String v2 = (i % 23 == 0 || i < 400) ? "" : String.valueOf(-1500 + ((i * 3) % 400));
+                    // First 500 distinct keys (i < 500) have ALWAYS-NULL v3; others mix NULL and non-NULL.
+                    String v3 = (i < 500 || i % 5 == 0) ? "" : String.valueOf(((i % 11) + 1) * 0.75);
+                    sbB.append(id1).append(',').append(id2).append(',').append(id3).append(',')
+                            .append(id4).append(',').append(id5).append(',').append(id6).append(',')
+                            .append(v1).append(',').append(v2).append(',').append(v3).append('\n');
+                }
+                java.nio.file.Path fB = dir.resolve("r5b_b.csv");
+                java.nio.file.Files.writeString(fB, sbB);
+                db.loadCsv("r5b_b", fB, ',', false);
+                st.execute("COPY r5b_b FROM '" + fB.toAbsolutePath() + "' (DELIMITER ',', HEADER false)");
+
+                // Query A: high-uniqueness 6-key packed agg on 4T -> populates & releases AggBlockPool
+                String qA = """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS v3, COUNT(*) AS cnt
+                        FROM r5b_a GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY cnt DESC, id3 ASC, id1 ASC, id2 ASC, id4 ASC, id5 ASC, id6 ASC LIMIT 30
+                        """;
+                var expA = DuckDbCrossCheckTest.runDuckDb(conn, qA);
+                db.setThreads(4);
+                db.setSimdEnabled(true);
+                DuckDbCrossCheckTest.assertResultsMatch("Query A [T=4]", expA, db.query(qA));
+                assertTrue(com.duckdbj.exec.HashAggregateSink.AggBlockPool.pooledBlockCount() > 0,
+                        "Expected AggBlockPool to retain released packed blocks after high-uniqueness query");
+
+                // Query B: immediately reuse dirty pooled blocks on all-NULL/mixed-NULL/overflow/NULL-key table
+                String qB1 = """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS sv3, AVG(v3) AS av3, COUNT(v3) AS cv3, COUNT(*) AS cnt
+                        FROM r5b_b GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id3 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST, id6 ASC NULLS FIRST
+                        LIMIT 200
+                        """;
+                String qB2 = """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS sv3, AVG(v3) AS av3, COUNT(v3) AS cv3, COUNT(*) AS cnt
+                        FROM r5b_b GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY sv3 ASC NULLS FIRST, id3 ASC NULLS FIRST, id6 ASC NULLS FIRST, id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST
+                        LIMIT 200
+                        """;
+                // Query B3: streaming emitChunks path with LIMIT 25 and NULLs/overflow
+                String qB3 = """
+                        SELECT id1, id2, id3, id4, id5, id6, SUM(v3) AS sv3, COUNT(*) AS cnt
+                        FROM r5b_b GROUP BY id1, id2, id3, id4, id5, id6
+                        ORDER BY cnt DESC, id3 ASC NULLS FIRST, id1 ASC NULLS FIRST, id2 ASC NULLS FIRST, id4 ASC NULLS FIRST, id5 ASC NULLS FIRST, id6 ASC NULLS FIRST
+                        LIMIT 25
+                        """;
+                // Query C: H2O_G3-like specialized 1-string inline ring
+                String qC = "SELECT id3, SUM(v1) AS s1, AVG(v3) AS a3 FROM r5b_a GROUP BY id3 ORDER BY s1 DESC, id3 ASC LIMIT 25";
+                // Query D: H2O_G7-like specialized 1-string inline ring with ALL-negative v1, v2
+                String qD = "SELECT id3, MAX(v1) - MIN(v2) AS rng FROM r5b_a GROUP BY id3 ORDER BY rng DESC, id3 ASC LIMIT 25";
+                // Query D2: H2O_G7-like with NULL v1/v2, NULL keys, and >16B strings
+                String qD2 = "SELECT id3, MAX(v1) - MIN(v2) AS rng FROM r5b_b GROUP BY id3 ORDER BY rng DESC NULLS LAST, id3 ASC NULLS FIRST LIMIT 50";
+
+                for (String sql : new String[]{qA, qB1, qB2, qB3, qC, qD, qD2}) {
+                    var expected = DuckDbCrossCheckTest.runDuckDb(conn, sql);
+                    for (int t : new int[]{1, 4}) {
+                        db.setThreads(t);
+                        db.setSimdEnabled(true);
+                        QueryResult actual = db.query(sql);
+                        DuckDbCrossCheckTest.assertResultsMatch(sql + " [T=" + t + "]", expected, actual);
+                    }
+                }
+            } finally {
+                try (var walk = java.nio.file.Files.walk(dir)) {
+                    walk.sorted(java.util.Comparator.reverseOrder()).forEach(path -> {
+                        try { java.nio.file.Files.deleteIfExists(path); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
 }
 
 

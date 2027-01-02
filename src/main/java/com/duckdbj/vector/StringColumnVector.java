@@ -1,6 +1,9 @@
 package com.duckdbj.vector;
 
 import com.duckdbj.types.DataType;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 
@@ -11,6 +14,8 @@ import java.util.Arrays;
  */
 public final class StringColumnVector extends ColumnVector {
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final VarHandle LONG_LE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
 
     public byte[] bytes;
     public int[] offsets;
@@ -225,14 +230,42 @@ public final class StringColumnVector extends ColumnVector {
         return Arrays.compareUnsigned(a, aOff, aOff + aLen, b, bOff, bOff + bLen);
     }
 
-    public static long hashBytes(byte[] buf, int off, int len) {
-        long h = 0xcbf29ce484222325L;
-        int end = off + len;
-        for (int i = off; i < end; i++) {
-            h ^= (buf[i] & 0xFFL);
-            h *= 0x100000001b3L;
+    public static long hashInline16(long f8, long l8, int len) {
+        long h = f8 ^ ((long) len * 0x9E3779B97F4A7C15L);
+        h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
+        if (len > 8) {
+            h ^= l8;
+            h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
         }
-        return h;
+        h = (h ^ (h >>> 27)) * 0x94d049bb133111ebL;
+        return h ^ (h >>> 31);
+    }
+
+    public static long hashBytes(byte[] buf, int off, int len) {
+        if (len <= 16) {
+            long f8;
+            if (len >= 8) {
+                f8 = (long) LONG_LE.get(buf, off);
+            } else {
+                f8 = 0L;
+                for (int i = 0; i < len; i++) {
+                    f8 |= (buf[off + i] & 0xFFL) << (i << 3);
+                }
+            }
+            long l8 = len > 8 ? (long) LONG_LE.get(buf, off + len - 8) : 0L;
+            return hashInline16(f8, l8, len);
+        }
+        long h = ((long) len * 0x9E3779B97F4A7C15L) ^ 0xcbf29ce484222325L;
+        int end = off + len;
+        int limit = end - 8;
+        for (int p = off; p < limit; p += 8) {
+            h ^= (long) LONG_LE.get(buf, p);
+            h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
+        }
+        h ^= (long) LONG_LE.get(buf, end - 8);
+        h = (h ^ (h >>> 30)) * 0xbf58476d1ce4e5b9L;
+        h = (h ^ (h >>> 27)) * 0x94d049bb133111ebL;
+        return h ^ (h >>> 31);
     }
 
     public void flattenInPlace(int count) {

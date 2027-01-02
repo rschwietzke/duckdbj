@@ -2,6 +2,9 @@ package com.duckdbj.exec;
 
 import com.duckdbj.plan.BoundExpr;
 import com.duckdbj.types.DataType;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.List;
 
 /**
@@ -9,6 +12,9 @@ import java.util.List;
  * Supports NULLS FIRST/LAST and OFFSET.
  */
 public final class TopNSink {
+    private static final VarHandle LONG_BE =
+            MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+
     private TopNSink() {}
 
     public static ColumnarBuffer topN(ColumnarBuffer input, List<BoundExpr.SortKey> keys, int limit) {
@@ -119,6 +125,10 @@ public final class TopNSink {
     public static final class StreamingTopNSink implements PhysicalSink {
         private final DataType[] types;
         private final List<BoundExpr.SortKey> keys;
+        private final int[] keyCols;
+        private final DataType[] keyTypes;
+        private final boolean[] keyAsc;
+        private final boolean[] keyNullsFirst;
         private final int limit;
         private final int offset;
         private final int keep;
@@ -126,20 +136,37 @@ public final class TopNSink {
         private final DataType key0Type;
         private final boolean key0Asc;
         private final boolean key0NullsFirst;
+        private final boolean hasVarcharKey1;
+        private final int key1Col;
+        private final boolean key1Asc;
         private final java.util.List<LocalHeap> locals = new java.util.ArrayList<>();
         private ColumnarBuffer output;
 
         public StreamingTopNSink(DataType[] types, List<BoundExpr.SortKey> keys, int limit, int offset) {
             this.types = types;
             this.keys = keys;
+            int kc = keys.size();
+            this.keyCols = new int[kc];
+            this.keyTypes = new DataType[kc];
+            this.keyAsc = new boolean[kc];
+            this.keyNullsFirst = new boolean[kc];
+            for (int i = 0; i < kc; i++) {
+                BoundExpr.SortKey k = keys.get(i);
+                keyCols[i] = k.colIndex();
+                keyTypes[i] = types[k.colIndex()];
+                keyAsc[i] = k.ascending();
+                keyNullsFirst[i] = k.nullsFirst();
+            }
             this.limit = limit;
             this.offset = Math.max(0, offset);
             this.keep = limit + this.offset;
-            BoundExpr.SortKey k0 = keys.get(0);
-            this.key0Col = k0.colIndex();
-            this.key0Type = types[key0Col];
-            this.key0Asc = k0.ascending();
-            this.key0NullsFirst = k0.nullsFirst();
+            this.key0Col = keyCols[0];
+            this.key0Type = keyTypes[0];
+            this.key0Asc = keyAsc[0];
+            this.key0NullsFirst = keyNullsFirst[0];
+            this.hasVarcharKey1 = kc >= 2 && keyTypes[1] == DataType.VARCHAR;
+            this.key1Col = hasVarcharKey1 ? keyCols[1] : -1;
+            this.key1Asc = hasVarcharKey1 && keyAsc[1];
         }
 
         @Override
@@ -194,6 +221,9 @@ public final class TopNSink {
             final ColumnarBuffer buf;
             final int[] heap;
             int size = 0;
+            private boolean root1Valid = false;
+            private int root1Len = 0;
+            private long root1PrefixBE = 0L;
             // Periodic string arena compaction so long runs never grow buf.strBytes unboundedly
             private int strReplacements = 0;
 
@@ -201,6 +231,32 @@ public final class TopNSink {
                 this.buf = new ColumnarBuffer(types, Math.max(16, keep + 1));
                 this.buf.rowCount = keep;
                 this.heap = new int[keep];
+            }
+
+            private void refreshRoot1() {
+                if (!hasVarcharKey1 || size == 0) return;
+                int slot = heap[0];
+                root1Valid = buf.isValid(key1Col, slot);
+                if (root1Valid) {
+                    int l = buf.strLengths[key1Col][slot];
+                    root1Len = l;
+                    root1PrefixBE = l >= 8 ? (long) LONG_BE.get(buf.strBytes[key1Col], buf.strOffsets[key1Col][slot]) : 0L;
+                } else {
+                    root1Len = 0;
+                    root1PrefixBE = 0L;
+                }
+            }
+
+            private boolean tieRejects(com.duckdbj.vector.DataChunk chunk, int r,
+                                       com.duckdbj.vector.StringColumnVector sv1, boolean sv1FlatValid) {
+                if (keyCols.length == 1) return true;
+                if (sv1FlatValid && root1Valid && root1Len >= 8 && sv1.lengths[r] >= 8) {
+                    int pcmp = Long.compareUnsigned((long) LONG_BE.get(sv1.bytes, sv1.offsets[r]), root1PrefixBE);
+                    if (pcmp != 0) {
+                        return key1Asc ? (pcmp > 0) : (pcmp < 0);
+                    }
+                }
+                return compareChunkRowToSlotFrom(chunk, r, heap[0], 1) >= 0;
             }
 
             @Override
@@ -214,6 +270,9 @@ public final class TopNSink {
 
                 // Fast inline key-0 rejection once heap is full (handles 99.9%+ of rows in 1 comparison!)
                 if (size == keep && v0AllValid && buf.isValid(key0Col, heap[0])) {
+                    com.duckdbj.vector.StringColumnVector sv1 = hasVarcharKey1
+                            ? (com.duckdbj.vector.StringColumnVector) chunk.vectors[key1Col] : null;
+                    boolean sv1FlatValid = sv1 != null && !sv1.isDictionaryEncoded && sv1.validity.allValid;
                     switch (key0Type) {
                         case DOUBLE -> {
                             double[] d0 = ((com.duckdbj.vector.DoubleColumnVector) v0).data;
@@ -222,10 +281,10 @@ public final class TopNSink {
                                 int r = idx != null ? idx[i] : i;
                                 double x = d0[r];
                                 if (Double.isNaN(x) || Double.isNaN(rootVal)) {
-                                    if (compareChunkRowToSlot(chunk, r, heap[0]) >= 0) continue;
+                                    if (compareChunkRowToSlotFrom(chunk, r, heap[0], 0) >= 0) continue;
                                 } else {
                                     if (key0Asc ? (x > rootVal) : (x < rootVal)) continue;
-                                    if (x == rootVal && compareChunkRowToSlot(chunk, r, heap[0]) >= 0) continue;
+                                    if (x == rootVal && tieRejects(chunk, r, sv1, sv1FlatValid)) continue;
                                 }
                                 replaceRoot(chunk, r);
                                 if (!buf.isValid(key0Col, heap[0])) {
@@ -243,7 +302,7 @@ public final class TopNSink {
                                 int r = idx != null ? idx[i] : i;
                                 long x = l0[r];
                                 if (key0Asc ? (x > rootVal) : (x < rootVal)) continue;
-                                if (x == rootVal && compareChunkRowToSlot(chunk, r, heap[0]) >= 0) continue;
+                                if (x == rootVal && tieRejects(chunk, r, sv1, sv1FlatValid)) continue;
                                 replaceRoot(chunk, r);
                                 if (!buf.isValid(key0Col, heap[0])) {
                                     sinkGeneralFrom(chunk, n, idx, i + 1);
@@ -260,7 +319,7 @@ public final class TopNSink {
                                 int r = idx != null ? idx[i] : i;
                                 int x = i0[r];
                                 if (key0Asc ? (x > rootVal) : (x < rootVal)) continue;
-                                if (x == rootVal && compareChunkRowToSlot(chunk, r, heap[0]) >= 0) continue;
+                                if (x == rootVal && tieRejects(chunk, r, sv1, sv1FlatValid)) continue;
                                 replaceRoot(chunk, r);
                                 if (!buf.isValid(key0Col, heap[0])) {
                                     sinkGeneralFrom(chunk, n, idx, i + 1);
@@ -285,7 +344,8 @@ public final class TopNSink {
                         heap[size] = slot;
                         siftUp(heap, size, buf, keys);
                         size++;
-                    } else if (compareChunkRowToSlot(chunk, r, heap[0]) < 0) {
+                        if (size == keep) refreshRoot1();
+                    } else if (compareChunkRowToSlotFrom(chunk, r, heap[0], 0) < 0) {
                         replaceRoot(chunk, r);
                     }
                 }
@@ -299,6 +359,7 @@ public final class TopNSink {
                     strReplacements = 0;
                     compactStrings();
                 }
+                refreshRoot1();
             }
 
             private void writeChunkRowToSlot(com.duckdbj.vector.DataChunk chunk, int r, int slot) {
@@ -355,9 +416,13 @@ public final class TopNSink {
             }
 
             private int compareChunkRowToSlot(com.duckdbj.vector.DataChunk chunk, int r, int slot) {
-                for (int ki = 0; ki < keys.size(); ki++) {
-                    BoundExpr.SortKey k = keys.get(ki);
-                    int col = k.colIndex();
+                return compareChunkRowToSlotFrom(chunk, r, slot, 0);
+            }
+
+            private int compareChunkRowToSlotFrom(com.duckdbj.vector.DataChunk chunk, int r, int slot, int startKi) {
+                int len = keyCols.length;
+                for (int ki = startKi; ki < len; ki++) {
+                    int col = keyCols[ki];
                     com.duckdbj.vector.ColumnVector v = chunk.vectors[col];
                     boolean va = v.validity.allValid || v.validity.isValid(r);
                     boolean vb = buf.isValid(col, slot);
@@ -365,11 +430,11 @@ public final class TopNSink {
                     if (!va && !vb) {
                         cmp = 0;
                     } else if (!va) {
-                        cmp = k.nullsFirst() ? -1 : 1;
+                        cmp = keyNullsFirst[ki] ? -1 : 1;
                     } else if (!vb) {
-                        cmp = k.nullsFirst() ? 1 : -1;
+                        cmp = keyNullsFirst[ki] ? 1 : -1;
                     } else {
-                        cmp = switch (types[col]) {
+                        cmp = switch (keyTypes[ki]) {
                             case INTEGER, DATE -> Integer.compare(((com.duckdbj.vector.IntColumnVector) v).data[r], buf.intCols[col][slot]);
                             case BIGINT -> Long.compare(((com.duckdbj.vector.LongColumnVector) v).data[r], buf.longCols[col][slot]);
                             case DOUBLE -> Double.compare(((com.duckdbj.vector.DoubleColumnVector) v).data[r], buf.doubleCols[col][slot]);
@@ -381,7 +446,7 @@ public final class TopNSink {
                                         buf.strBytes[col], buf.strOffsets[col][slot], buf.strLengths[col][slot]);
                             }
                         };
-                        if (!k.ascending()) cmp = -cmp;
+                        if (!keyAsc[ki]) cmp = -cmp;
                     }
                     if (cmp != 0) return cmp;
                 }
